@@ -402,6 +402,29 @@ async def test_new_thread_falls_back_to_a_full_navigation(driver, fast):
     assert tab.session.sent == ["Page.navigate"]  # type: ignore[attr-defined]
 
 
+async def test_idle_tab_past_max_age_forces_full_navigation(driver, fast):
+    from muse2api.drivers.browser.driver import IDLE_RELOAD_SECONDS
+
+    tab = _Tab("a0", "ctx", "t", _NavSession(router=True))  # type: ignore[arg-type]
+    tab.last_used_at -= IDLE_RELOAD_SECONDS + 10
+    await driver._new_thread(tab)
+    assert tab.session.sent == ["Page.navigate"]  # type: ignore[attr-defined]
+
+
+async def test_unfinished_stream_marks_tab_stale_and_closes(driver, fast, monkeypatch):
+    closed = []
+    tab = _Tab(ACC.id, "ctx", "t0", _FakeSession())  # type: ignore[arg-type]
+
+    async def fake_close(t):
+        t.closed = True
+        closed.append(t)
+
+    monkeypatch.setattr(driver, "_close_tab", fake_close)
+    req = ChatRequest(prompt="hi", model="muse-chat", turns=[("user", "hi")])
+    await driver._finish_stream(tab, ACC, req, finished=False)
+    assert tab.stale and tab.closed and closed == [tab]
+
+
 # ---- warm threads ----
 
 async def test_chat_goes_into_a_warm_thread_without_opening_one(driver, monkeypatch):

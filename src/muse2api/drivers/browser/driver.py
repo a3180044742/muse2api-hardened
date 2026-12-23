@@ -76,6 +76,8 @@ STABLE_POLLS_FORCE = 40
 HOT_BUBBLE_LIMIT = 16
 # A new thread often shows "Connecting..." for 10-30s and then answers normally.
 STALL_GIVE_UP = 45.0
+# Idle tabs whose workspace WebSocket disconnected recover via full Page.navigate.
+IDLE_RELOAD_SECONDS = 600.0
 QUOTA_CACHE_SECONDS = 1800.0
 
 
@@ -162,6 +164,7 @@ class Tab:
     stale: bool = False
     """Cookies were renewed; close this tab once it is idle."""
     closed: bool = False
+    last_used_at: float = field(default_factory=time.monotonic)
 
     @property
     def has_state(self) -> bool:
@@ -326,6 +329,7 @@ class BrowserDriver(MuseDriver):
     async def _checkin(self, tab: Tab) -> None:
         # Free the tab before taking the lock: a request cancelled while waiting for
         # the lock (client gone) must not leave its tab marked busy for good.
+        tab.last_used_at = time.monotonic()
         tab.busy = False
         await asyncio.shield(self._notify_tabs())
         if tab.stale:
@@ -547,6 +551,8 @@ class BrowserDriver(MuseDriver):
 
     async def _on_thread(self, tab: Tab) -> bool:
         """The open page is the saved conversation and can take another message."""
+        if (time.monotonic() - tab.last_used_at) >= IDLE_RELOAD_SECONDS:
+            return False
         href = await self._href(tab)
         if not self._same_thread(href, tab):
             return False
@@ -564,6 +570,8 @@ class BrowserDriver(MuseDriver):
     async def _soft_new_thread(self, tab: Tab) -> bool:
         """Switch an already loaded muse.ai page to a blank thread without reloading it.
         False means the caller should fall back to a full navigation."""
+        if (time.monotonic() - tab.last_used_at) >= IDLE_RELOAD_SECONDS:
+            return False
         with contextlib.suppress(CDPError, TimeoutError):
             if not await tab.session.evaluate(dom.SOFT_NEW_THREAD, timeout=5.0):
                 return False
@@ -821,6 +829,7 @@ class BrowserDriver(MuseDriver):
             raise UpstreamError(message) from exc
         except BaseException:
             self._forget(tab)
+            tab.stale = True
             await self._checkin(tab)
             raise
         else:
@@ -867,6 +876,8 @@ class BrowserDriver(MuseDriver):
                 log.info("reply finished but the thread url was not ready yet")
         else:
             self._forget(tab)
+            if not finished:
+                tab.stale = True
         await self._checkin(tab)
         self.prewarm(account)
 

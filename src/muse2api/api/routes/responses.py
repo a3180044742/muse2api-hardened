@@ -17,7 +17,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
@@ -30,7 +30,7 @@ from ...drivers.base import ChatRequest, InputImage
 from ...errors import FeatureNotImplemented, InvalidRequest, Muse2APIError, NotFound, UpstreamError
 from ...services.container import Services
 from ...services.responses_state import ResponseSnapshot, ResponsesState
-from ..deps import get_services, require_api_key
+from ..deps import conversation_key, get_services, require_api_key
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["responses"], dependencies=[Depends(require_api_key)])
@@ -40,7 +40,7 @@ def _approx_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def _sse(payload: dict | str) -> bytes:
+def _sse(payload: dict[str, Any] | str) -> bytes:
     data = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     return f"data: {data}\n\n".encode()
 
@@ -274,49 +274,50 @@ def _merge_continuation(body: ResponseRequest, previous: ResponseSnapshot | None
         call = calls[call_id]
         messages.append({"role": "assistant", "content":
                          f"[Function call {call['name']}: {call['arguments']}]"})
-        messages.append({"role": "tool", "content": output})
+        messages.append({"role": "tool", "name": call["name"],
+                         "tool_call_id": call_id, "content": output})
     tools = body.tools if body.tools is not None else previous.tools
     return messages, tools or [], tool_items
 
 
-def _to_messages(body: ResponseRequest, *, allow_tools: bool = False) -> list[dict]:
+def _to_messages(body: ResponseRequest, *, allow_tools: bool = False) -> list[dict[str, Any]]:
     """Convert Responses ``input`` / ``instructions`` to chat-style messages."""
-    messages: list[dict] = []
+    messages: list[dict[str, Any]] = []
     if body.instructions:
         messages.append({"role": "system", "content": body.instructions})
     inp = body.input
-    if inp is None or (isinstance(inp, str) and not inp.strip()):
-        pass
-    elif isinstance(inp, str):
-        messages.append({"role": "user", "content": inp})
+    if isinstance(inp, str):
+        if inp.strip():
+            messages.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
-        for item in inp:
+        for item in cast(list[Any], inp):
             if not isinstance(item, dict):
                 raise InvalidRequest("input items must be objects")
-            itype = item.get("type")
+            d = cast(dict[str, Any], item)
+            itype = d.get("type")
             if itype in _TOOL_ITEMS:
                 if allow_tools and itype == "function_call":
-                    name = item.get("name")
-                    arguments = item.get("arguments", "{}")
+                    name = d.get("name")
+                    arguments = d.get("arguments", "{}")
                     messages.append({"role": "assistant", "content":
                                      f"[Function call {name}: {arguments}]",
-                                     "_function_call": item})
+                                     "_function_call": d})
                     continue
                 if allow_tools and itype == "function_call_output":
-                    call_id = item.get("call_id")
-                    output = item.get("output", "")
+                    call_id = d.get("call_id")
+                    output = d.get("output", "")
                     messages.append({"role": "tool", "content": str(output),
                                      "_function_call_output": {"call_id": call_id}})
                     continue
                 raise InvalidRequest(
                     f"input item type '{itype}' is not supported: "
                     "muse.ai has no function calling")
-            if "role" in item or itype in ("message", None):
-                messages.append({"role": item.get("role", "user"),
-                                 "content": item.get("content")})
+            if "role" in d or itype in ("message", None):
+                messages.append({"role": d.get("role", "user"),
+                                 "content": d.get("content")})
             else:
                 raise InvalidRequest(f"unsupported input item type '{itype}'")
-    else:
+    elif inp is not None:
         raise InvalidRequest("input must be a string or a list of items")
     return messages
 
@@ -345,7 +346,7 @@ def _tool_continuation_state(body: ResponseRequest, owner_id: str,
     return None
 
 
-def _message_item(msg_id: str, text: str) -> dict:
+def _message_item(msg_id: str, text: str) -> dict[str, Any]:
     return {"id": msg_id, "type": "message", "status": "completed", "role": "assistant",
             "content": [{"type": "output_text", "annotations": [], "text": text}]}
 
@@ -354,7 +355,7 @@ def _function_call_item(call: dict[str, Any], *, status: str = "completed") -> d
     return {**call, "status": status}
 
 
-def _usage(input_text: str, output_text: str) -> dict:
+def _usage(input_text: str, output_text: str) -> dict[str, Any]:
     i, o = _approx_tokens(input_text), _approx_tokens(output_text)
     return {"input_tokens": i, "output_tokens": o, "total_tokens": i + o,
             "input_tokens_details": {"cached_tokens": 0},
@@ -365,7 +366,7 @@ def _response_object(resp_id: str, msg_id: str, created: int, model: str, text: 
                      input_text: str, *, status: str = "completed",
                      output: list[dict[str, Any]] | None = None,
                      tools: list[dict[str, Any]] | None = None,
-                     tool_choice: Any = None) -> dict:
+                     tool_choice: Any = None) -> dict[str, Any]:
     advertised_tools = tools or []
     choice = tool_choice if tool_choice is not None else ("auto" if advertised_tools else "none")
     return {"id": resp_id, "object": "response", "created_at": created, "model": model,
@@ -424,9 +425,9 @@ async def _tool_events(resp_id: str, created: int, model: str, call: dict[str, A
                                              tool_choice=tool_choice)})
 
 
-@router.post("/v1/responses")
+@router.post("/v1/responses", response_model=None)
 async def create_response(body: ResponseRequest, request: Request,
-                          svc: Services = Depends(get_services)):
+                          svc: Annotated[Services, Depends(get_services)]) -> dict[str, Any] | StreamingResponse:
     request.state.model = body.model  # logged even if it does not resolve
     spec = resolve_model(body.model, "chat")
     request.state.model = body.model or spec.id
@@ -469,20 +470,17 @@ async def create_response(body: ResponseRequest, request: Request,
     cancel = asyncio.Event()
     req = ChatRequest(
         prompt=flat.text,
-        model=spec.id,
+        model=resolve_model(body.model, "chat").id,
         images=images,
         timeout=svc.settings.chat_timeout,
         first_token_timeout=svc.settings.first_token_timeout,
-        conversation_hint=body.user,
+        conversation_hint=(
+            None if (tools_enabled and tools) or previous is not None
+            else conversation_key(request, body.user)
+        ),
         turns=message_turns(messages),
         cancel=cancel,
     )
-    try:
-        stream = svc.gateway.chat_stream(req)
-    except BaseException:
-        if reserved_call_ids:
-            svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
-        raise
     resp_id = "resp_" + uuid.uuid4().hex[:24]
     msg_id = "msg_" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -496,17 +494,23 @@ async def create_response(body: ResponseRequest, request: Request,
         # one JSON function_call envelope; arbitrary prose is never advertised
         # as a structured call.
         try:
+            stream = svc.gateway.chat_stream(req)
+        except BaseException:
+            if reserved_call_ids and previous is not None:
+                svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
+            raise
+        try:
             generated_text = "".join([delta async for delta in stream])
         except BaseException:
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             raise
         finally:
             with contextlib.suppress(Exception):
-                await stream.aclose()
+                await stream.aclose()  # type: ignore[attr-defined]
         tool_call = _tool_call_from_text(generated_text, tools, effective_choice)
         if tool_call is None and choice == "required":
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             raise UpstreamError("upstream did not produce a valid structured tool call",
                                 code="upstream_invalid_tool_call")
@@ -541,24 +545,31 @@ async def create_response(body: ResponseRequest, request: Request,
             tools=tools, pending_calls={},
         ))
 
-    if generated_text is not None:
-        stream = _text_chunks(generated_text)
-
     if not body.stream:
         try:
-            text = generated_text if generated_text is not None else "".join([d async for d in stream])
+            text = (
+                generated_text if generated_text is not None
+                else await svc.gateway.chat_complete(req)
+            )
             await save_text_state(text)
             if previous is not None and consumed_call_ids:
                 svc.responses.consume_calls(owner_id, previous.response_id, consumed_call_ids)
             return _response_object(resp_id, msg_id, created, model_name, text, flat.text,
                                     tools=tools, tool_choice=effective_choice)
         except BaseException:
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             raise
-        finally:
-            with contextlib.suppress(Exception):
-                await stream.aclose()
+
+    if generated_text is not None:
+        stream = _text_chunks(generated_text)
+    else:
+        try:
+            stream = svc.gateway.chat_stream(req)
+        except BaseException:
+            if reserved_call_ids and previous is not None:
+                svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
+            raise
 
     async def events(first: str | None) -> AsyncIterator[bytes]:
         # ``first`` is the pre-fetched first delta when heartbeats are disabled;
@@ -608,7 +619,7 @@ async def create_response(body: ResponseRequest, request: Request,
                         pending.cancel()
             produced = first or ""
 
-            def delta_event(delta: str) -> dict:
+            def delta_event(delta: str) -> dict[str, Any]:
                 return {"type": "response.output_text.delta", "sequence_number": seq,
                         "item_id": msg_id, "output_index": 0, "content_index": 0,
                         "delta": delta, "logprobs": []}
@@ -641,22 +652,22 @@ async def create_response(body: ResponseRequest, request: Request,
                                                      produced, flat.text, tools=tools,
                                                      tool_choice=effective_choice)})
         except Muse2APIError as exc:
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             yield _failed_event(resp_id, msg_id, created, model_name, flat.text, seq, exc.to_body()["error"])
         except Exception as exc:  # noqa: BLE001
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             yield _failed_event(resp_id, msg_id, created, model_name, flat.text, seq,
                                {"message": "internal error", "type": "server_error",
                                 "code": "internal_error"})
             log.error("responses stream crashed (%s)", type(exc).__name__)
         finally:
-            if reserved_call_ids:
+            if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
             cancel.set()
             with contextlib.suppress(Exception):
-                await stream.aclose()
+                await stream.aclose()  # type: ignore[attr-defined]
 
     # With stream_heartbeat_interval set (C4), the 200 goes out immediately;
     # upstream errors then surface as SSE error events instead of HTTP codes.
@@ -673,10 +684,10 @@ async def create_response(body: ResponseRequest, request: Request,
     except StopAsyncIteration:
         first = ""
     except BaseException:
-        if reserved_call_ids:
+        if reserved_call_ids and previous is not None:
             svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
         with contextlib.suppress(Exception):
-            await stream.aclose()
+            await stream.aclose()  # type: ignore[attr-defined]
         raise
 
     return StreamingResponse(events(first), media_type="text/event-stream",

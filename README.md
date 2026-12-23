@@ -56,10 +56,11 @@ The project focuses on **clean engineering and easy collaboration**:
 | Admin API (account CRUD, renewal, reset, status) | ✅ Implemented | Accepts cookie dicts, raw `Cookie` header strings and EditThisCookie JSON, plus bulk import via `/admin/accounts/import`; per-account quota snapshot at `/admin/accounts/{id}/quota` |
 | Mock driver | ✅ Implemented | Offline fake data |
 | Browser driver (Chromium + CDP) | 🧪 Needs live testing | Full chat, image and video flows are written |
-| Session renewal / keepalive | 🧪 Needs live testing | Plain HTTP, disabled by default |
+| Session renewal / keepalive | 🧪 Needs live testing | Plain HTTP, on by default every 10 min; also wakes the account's VM so the first request is not slowed by a cold start |
 | Direct HTTP protocol driver | 🚧 Reserved | Returns 501 |
 | `/v1/images/edits` (reference images) | ✅ Implemented | Images are references for a new image; `mask` is rejected |
-| `/v1/responses` | ✅ Text/SSE; structured tools opt-in | Text Responses are supported. Tool emulation is disabled by default and must pass live validation before enabling. |
+| `/v1/responses` | ✅ Text/SSE; structured tools opt-in | Non-streaming and streaming, events match the openai SDK; tool emulation is disabled by default (`MUSE2API_RESPONSES_TOOLS_ENABLED=false`) |
+| Function calling (`tools`) | ✅ Emulated (`/v1/chat/completions`) | Tools go into the prompt; calls in the reply come back as `tool_calls` |
 | Streaming heartbeats (SSE keepalive) | ✅ Implemented | Opt-in with `MUSE2API_STREAM_HEARTBEAT_INTERVAL`; sends `: keepalive` comments while waiting for the first token |
 | Automatic media cleanup | ✅ Implemented | `MUSE2API_MEDIA_RETENTION_DAYS` (default 14, `0` disables); hourly background pruning |
 | SSRF guard for server-side image fetches | ✅ Implemented | Private and loopback URLs are rejected |
@@ -164,8 +165,33 @@ If `MUSE2API_API_KEY` is not set, a key is generated on first start and saved to
 
 ### Docker
 
+Multi-architecture images are published to GitHub Container Registry whenever an upstream Git tag is created:
+
+- `ghcr.io/www222fff/muse2api:<tag>` preserves the exact Git tag (for example, `:1.0`).
+- `ghcr.io/www222fff/muse2api:latest` points to the highest stable numeric tag.
+- Images support `linux/amd64` and `linux/arm64`. Pre-release tags are published under their exact tag but do not move `:latest`.
+
+For anonymous pulls, the GHCR package must be set to **Public** in the package settings. Private packages require `docker login ghcr.io`.
+
 ```bash
 cp .env.example .env
+docker pull ghcr.io/www222fff/muse2api:latest
+docker run -d \
+  --name muse2api \
+  --restart unless-stopped \
+  --env-file .env \
+  -e MUSE2API_HOST=0.0.0.0 \
+  -p 18610:18610 \
+  --shm-size=1gb \
+  -v muse2api-data:/app/data \
+  ghcr.io/www222fff/muse2api:latest
+```
+
+To pin a specific release, replace `:latest` with its exact upstream tag, for example `ghcr.io/www222fff/muse2api:1.0`. The named volume keeps accounts, API keys and generated media across container replacements.
+
+To build from source instead:
+
+```bash
 docker compose up -d --build
 ```
 
@@ -180,7 +206,7 @@ Dependabot also checks Python and GitHub Actions dependencies weekly. Every depe
 ### Use a real account (browser driver)
 
 1. Install Chromium or Chrome and set `MUSE2API_DRIVER=browser` in `.env`.
-2. Export the cookies from a browser that is logged in to muse.ai. `hatch_sess`, `hatch_vml` and `hatch_native_auth_device` are required; `hatch_gw` is forwarded when present but may be absent.
+2. Export the cookies from a browser that is logged in to muse.ai. At least `hatch_sess` and `hatch_native_auth_device` are required; `hatch_gw` and `hatch_vml` are passed through when present. Import all muse.ai cookies, including `__Host-` ones.
 3. Import the account through the Admin API (see the example below).
 
 ## API examples
@@ -207,6 +233,10 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)
 ```
+
+**Multi-turn conversations**
+
+Chat is stateless by default: each request opens a new muse.ai thread and sends the full `messages` history, so clients never share a thread. Pass a stable `user` to keep one conversation on one thread; follow-ups then send only the new user turn, which is faster. The key is scoped by API key, so two keys sending the same `user` stay apart. Each account serves `MUSE2API_ACCOUNT_MAX_CONCURRENCY` conversations at once (default 4), one tab each, and keeps `MUSE2API_WARM_THREADS` started threads (default 2) so a new conversation answers in about 5s instead of 20-40s. Each muse.ai account runs on one cloud VM, and conversations on the same account slow each other down: measured on one account, one request at a time took about 5s, three at once about 20s each, and ten at once 33-95s with a timeout. More tabs per account do not help; for about 10 people use 3 or more accounts, which the pool spreads requests across.
 
 **Text to image**
 
@@ -268,7 +298,7 @@ curl http://localhost:18610/v1/videos/task_xxx -H "Authorization: Bearer $KEY"
 ```bash
 curl http://localhost:18610/admin/accounts \
   -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"label":"acc1","cookies":{"hatch_sess":"...","hatch_gw":"...","hatch_vml":"...","hatch_native_auth_device":"..."}}'
+  -d '{"label":"acc1","cookies":{"hatch_sess":"...","hatch_native_auth_device":"..."}}'
 ```
 
 ### Endpoints
@@ -290,7 +320,20 @@ curl http://localhost:18610/admin/accounts \
 | GET | `/admin/requests` · `/admin/stats?window=1h\|24h\|7d` | Request log (filters: `key_id`, `account_id`, `status=2xx\|4xx\|5xx`, `path`, `since`, `hide_polls`) · aggregates |
 | GET | `/admin/extension.zip` | Download the cookie-import extension (admin key required) |
 | GET | `/dashboard` | Web dashboard (asks for the admin key in the browser) |
-| POST | `/v1/responses` | Text/SSE Responses; `previous_response_id` and structured tool replay are available only with `MUSE2API_RESPONSES_TOOLS_ENABLED=true` |
+| POST | `/v1/responses` | OpenAI Responses API (streaming and non-streaming); `previous_response_id` and structured tool replay require `MUSE2API_RESPONSES_TOOLS_ENABLED=true` |
+
+> **Emulated function calling.** muse.ai has no native tool calling, so the
+> gateway writes the `tools` of a chat request into the prompt and asks for
+> calls as `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` or a JSON
+> block. Calls found in the reply come back as OpenAI `tool_calls` with
+> `finish_reason: "tool_calls"`, streaming or not; tool results sent back as
+> `role: "tool"` messages go into the next prompt. Whether the model emits a
+> call is up to it, and `tool_choice` is ignored. With `tools`, a streamed
+> reply arrives in one chunk at the end, since it has to be parsed first.
+> Sampling parameters (`temperature`, `top_p`, `max_tokens`) are ignored. System and developer messages are
+> forwarded inside a `<system_instructions>` block at the start of the prompt
+> on a best-effort basis: the muse chat has no native system role, so whether
+> the upstream model treats the block as binding instructions is up to it.
 
 ### Dashboard, API keys and request log
 
@@ -320,10 +363,14 @@ All settings come from environment variables (prefix `MUSE2API_`) or a `.env` fi
 | `MUSE2API_PUBLIC_BASE` | empty | Public base URL used in media links; derived from the request when empty |
 | `MUSE2API_POOL_STRATEGY` | `lru` | Account scheduling: `lru` / `round_robin` / `affinity` |
 | `MUSE2API_MAX_FAILOVER` | `2` | Maximum number of retries on another account |
-| `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `1` | Parallel requests per account (browser driver: one tab each); 4 works well |
+| `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `4` | Parallel requests per account (browser driver: one tab each, about 300 MB of memory per tab) |
+| `MUSE2API_WARM_THREADS` | `2` | Pre-started threads kept per account. A new muse.ai thread takes 20-40s to answer its first message, a started one about 5s, so chats that need a new thread go into a warm one. Each costs one extra short message of quota; needs a concurrency of at least 2 |
 | `MUSE2API_CHROMIUM_PATH` | auto-detected | Path to the browser executable |
-| `MUSE2API_KEEPALIVE_ENABLED` | `false` | Periodically renew sessions in the background |
-| `MUSE2API_RESPONSES_TOOLS_ENABLED` | `false` | Opt-in prompt-emulated structured tools; keep off until live Muse validation |
+| `MUSE2API_KEEPALIVE_ENABLED` | `true` | Periodically renew sessions and wake each account's VM in the background |
+| `MUSE2API_KEEPALIVE_INTERVAL` | `600` | Seconds between keepalive rounds |
+| `MUSE2API_WAKE_CONFIRM_S` | `20` | Seconds to wait for a woken VM to report `RUNNING` |
+| `MUSE2API_QUOTA_CACHE_S` | `1800` | How long a quota reading is reused before muse.ai is asked again |
+| `MUSE2API_RESPONSES_TOOLS_ENABLED` | `false` | Opt-in prompt-emulated structured tools for `/v1/responses`; keep off until live Muse validation |
 | `MUSE2API_RESPONSES_STATE_TTL` | `900` | Seconds to retain process-local Responses IDs and pending calls |
 | `MUSE2API_MATTING_MODEL` | `birefnet-general` | Model for `background: "transparent"` (`birefnet-general-lite` is faster) |
 
@@ -332,9 +379,9 @@ All settings come from environment variables (prefix `MUSE2API_`) or a `.env` fi
 All reserved modules and outstanding work are tracked in **[TODO.md](TODO.md)**, in four groups:
 
 - **Verification and live testing (do first)**: get the tests passing, test the browser driver against real accounts, and verify image/video generation and session renewal.
-- **Drivers**: direct HTTP protocol driver, conversation thread reuse, quota lookup.
-- **Protocol**: `/v1/responses`, mask-based inpainting, emulated tool calling.
-- **Accounts, admin and operations**: cookie import browser extension, storage backends, per-key rate limits, Prometheus metrics.
+- **Drivers**: direct HTTP protocol driver, conversation thread reuse, quota-aware scheduling.
+- **Protocol**: mask-based inpainting.
+- **Accounts, admin and operations**: storage backends, per-key rate limits, Prometheus metrics.
 
 Each task lists its location, approach and definition of done. Places marked `TODO(contributors)` in the code are the reserved extension points.
 

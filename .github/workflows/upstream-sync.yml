@@ -191,19 +191,24 @@ jobs:
       - name: Create or update conflict issue
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
           BASE_SHA: ${{ needs.plan.outputs.base_sha }}
         run: |
           set -euo pipefail
+          if [[ "$(gh api "repos/${REPO}" --jq '.has_issues')" != "true" ]]; then
+            echo "Issues are disabled on ${REPO}; skipping conflict issue creation."
+            exit 0
+          fi
           title='Upstream Muse update needs conflict resolution'
           body="Upstream main is at ${UPSTREAM_SHA}, while this branch is ${BASE_SHA}. The scheduled sync could not produce a clean merge. Resolve the conflict in a reviewed change, then close this issue. No upstream code was published or deployed."
-          issue="$(gh issue list --state open --limit 100 --json number,title \
+          issue="$(gh issue list --repo "$REPO" --state open --limit 100 --json number,title \
             --jq '.[] | select(.title == "Upstream Muse update needs conflict resolution") | .number' \
             | head -n 1)"
           if [[ -n "$issue" ]]; then
-            gh issue edit "$issue" --body "$body"
+            gh issue edit "$issue" --repo "$REPO" --body "$body"
           else
-            gh issue create --title "$title" --body "$body"
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
           fi
 
   report-test-failure:
@@ -217,17 +222,22 @@ jobs:
       - name: Create or update test failure issue
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           UPSTREAM_SHA: ${{ needs.plan.outputs.upstream_sha }}
           MERGE_SHA: ${{ needs.plan.outputs.merge_sha }}
         run: |
           set -euo pipefail
+          if [[ "$(gh api "repos/${REPO}" --jq '.has_issues')" != "true" ]]; then
+            echo "Issues are disabled on ${REPO}; skipping failure issue creation."
+            exit 0
+          fi
           title='Upstream Muse update failed candidate tests'
           body="Upstream main is at ${UPSTREAM_SHA}; candidate merge ${MERGE_SHA} failed Ruff or the Python 3.10/3.12 test matrix. Review the workflow run before changing this repository. No upstream code was published or deployed."
-          issue="$(gh issue list --state open --limit 100 --json number,title \
+          issue="$(gh issue list --repo "$REPO" --state open --limit 100 --json number,title \
             --jq '.[] | select(.title == "Upstream Muse update failed candidate tests") | .number' \
             | head -n 1)"
           if [[ -n "$issue" ]]; then
-            gh issue edit "$issue" --body "$body"
+            gh issue edit "$issue" --repo "$REPO" --body "$body"
           else
-            gh issue create --title "$title" --body "$body"
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
           fi

@@ -191,6 +191,13 @@ def test_malformed_wake_outcome_does_not_clear_or_create_block():
     assert account.meta["kind_blocked_until"]["video"] == 9999999999
 
 
+async def test_already_running_needs_no_sleep(scripted_upstream):
+    scripted_upstream["sessions"] = [_session("RUNNING")]
+    clock = FakeClock()
+    info = await muse.renew_session(dict(COOKIES), confirm_s=20, sleep=clock.sleep, clock=clock)
+    assert info.meta["vm_wake_ok"] is True and clock.sleeps == []
+
+
 async def test_never_running_is_not_confirmed_and_stops_at_deadline(scripted_upstream):
     scripted_upstream["sessions"] = [_session("SUSPENDED")]
     clock = FakeClock()
@@ -314,4 +321,3 @@ async def test_admin_reports_wake_state_and_reset_clears_block(client, admin):
     assert account.meta["kind_blocked_until"]["video"] > time.time()
     client.post(f"/admin/accounts/{account_id}/reset", headers=admin)
     assert "kind_blocked_until" not in pool.get(account_id).meta
-

@@ -17,7 +17,8 @@ const STORE_KEY = "muse2api_ext_cfg";
 const LANG_KEY = "muse2api_ext_lang";
 
 // Core httpOnly cookies required for generation.
-const ESSENTIAL = ["hatch_sess", "hatch_vml", "hatch_native_auth_device"];
+// hatch_gw / hatch_vml are optional: muse.ai no longer sets them for every session.
+const ESSENTIAL = ["hatch_sess", "hatch_native_auth_device"];
 
 // ---- i18n ----
 const LANG_STRINGS = {
@@ -201,6 +202,14 @@ async function grabCookies() {
   return { cookies, expires: expiresMap };
 }
 
+// muse.ai ends a login 30 days after sign-in: the earlier expiry of the two login
+// cookies. hatch_vml (48h, re-issued on every renewal) is only a fallback.
+function loginExpiry(expires) {
+  const login = ["hatch_sess", "hatch_native_auth_device"]
+    .map((k) => expires[k]).filter(Boolean);
+  return login.length ? Math.min(...login) : (expires["hatch_vml"] || null);
+}
+
 // ---- main action ----
 async function run() {
   const base = normBase($("base").value);
@@ -230,6 +239,13 @@ async function run() {
 
     log(s("uploading", { n: names.length, base }));
 
+    const origin = new URL(base).origin + "/*";
+    const allowed = await chrome.permissions.request({ origins: [origin] });
+    if (!allowed) {
+      log("Allow the extension to access " + new URL(base).origin + ", then click again.", "bad");
+      return;
+    }
+
     const res = await fetch(base + "/admin/accounts", {
       method: "POST",
       headers: {
@@ -257,7 +273,7 @@ async function run() {
     await saveCfg(base, label);
     $("key").value = "";
     const expTs = added.expires_at
-      || (expires["hatch_vml"] ? expires["hatch_vml"] : null);
+      || loginExpiry(expires);
     log(
       s("success", {
         label: added.label || label || s("auto"),

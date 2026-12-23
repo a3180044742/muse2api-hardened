@@ -54,7 +54,7 @@ class TaskManager:
         # Runs in the task's own context, so it still sees the submitting request's state.
         self.on_finish = on_finish
         self._tasks: dict[str, Task] = {}
-        self._running: dict[str, asyncio.Task] = {}
+        self._running: dict[str, asyncio.Task[None]] = {}
 
     async def load(self) -> None:
         if not self.path.is_file():
@@ -95,7 +95,7 @@ class TaskManager:
 
     async def _run(self, task: Task, runner: Runner) -> None:
         def progress(p: int) -> None:
-            task.progress = max(task.progress, min(99, int(p)))
+            task.progress = max(task.progress, min(99, p))
             task.updated_at = time.time()
 
         task.status = TaskStatus.RUNNING

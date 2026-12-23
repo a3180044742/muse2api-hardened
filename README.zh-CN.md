@@ -56,10 +56,11 @@ muse2api 把 muse.ai 的聊天、文生图和文生视频能力变成标准的 O
 | Admin API（账号增删改查、续期、重置、状态） | ✅ 已实现 | 支持 cookie 字典、原始 `Cookie` 请求头字符串、EditThisCookie JSON 三种导入格式，还有批量导入接口 `/admin/accounts/import`；单账号额度快照 `/admin/accounts/{id}/quota` |
 | Mock driver | ✅ 已实现 | 离线假数据 |
 | 浏览器 driver（Chromium + CDP） | 🧪 待实测 | 聊天、图片、视频全流程已写好 |
-| 会话续期 / 保活 | 🧪 待实测 | 纯 HTTP，默认关闭 |
+| 会话续期 / 保活 | 🧪 待实测 | 纯 HTTP，默认开启，每 10 分钟一次；同时唤醒账号的 VM，第一条请求不用等冷启动 |
 | 直连 HTTP 协议 driver | 🚧 预留 | 返回 501 |
 | `/v1/images/edits`（参考图） | ✅ 已实现 | 参考图用于生成新图；不支持 `mask` |
-| `/v1/responses` | ✅ 文本/SSE；结构化工具需显式开启 | 文本 Responses 已支持。工具仿真默认关闭，开启前必须完成真实 Muse 验证。 |
+| `/v1/responses` | ✅ 文本/SSE；结构化工具需显式开启 | 支持流式和非流式，事件序列与 openai SDK 一致；工具仿真默认关闭（`MUSE2API_RESPONSES_TOOLS_ENABLED=false`） |
+| 函数调用（`tools`） | ✅ 仿真（`/v1/chat/completions`） | 工具定义写进提示词；回复里的调用转成 `tool_calls` 返回 |
 | 流式心跳（SSE keepalive） | ✅ 已实现 | 用 `MUSE2API_STREAM_HEARTBEAT_INTERVAL` 开启；等第一个 token 期间发送 `: keepalive` 注释 |
 | 媒体自动清理 | ✅ 已实现 | `MUSE2API_MEDIA_RETENTION_DAYS`（默认 14 天，`0` 关闭）；每小时后台清理 |
 | 服务端图片抓取的 SSRF 防护 | ✅ 已实现 | 拒绝内网和回环地址 |
@@ -164,8 +165,33 @@ python -m muse2api        # 默认监听 http://127.0.0.1:18610
 
 ### Docker
 
+每次上游创建新的 Git tag 时，都会自动将多架构镜像发布到 GitHub Container Registry：
+
+- `ghcr.io/www222fff/muse2api:<tag>` 使用与 Git tag 完全一致的镜像标签（例如 `:1.0`）。
+- `ghcr.io/www222fff/muse2api:latest` 始终指向版本号最高的稳定数字标签。
+- 镜像支持 `linux/amd64` 和 `linux/arm64`。预发布版本也会按原始 tag 发布，但不会更新 `:latest`。
+
+如需匿名拉取，必须在 GHCR package 设置中将镜像包设为 **Public**。私有镜像包需要先执行 `docker login ghcr.io`。
+
 ```bash
 cp .env.example .env
+docker pull ghcr.io/www222fff/muse2api:latest
+docker run -d \
+  --name muse2api \
+  --restart unless-stopped \
+  --env-file .env \
+  -e MUSE2API_HOST=0.0.0.0 \
+  -p 18610:18610 \
+  --shm-size=1gb \
+  -v muse2api-data:/app/data \
+  ghcr.io/www222fff/muse2api:latest
+```
+
+如需固定使用某个版本，请将 `:latest` 替换为对应的上游 Git tag，例如 `ghcr.io/www222fff/muse2api:1.0`。命名 volume 会在替换容器时保留账号、API key 和生成的媒体文件。
+
+如需从源码构建：
+
+```bash
 docker compose up -d --build
 ```
 
@@ -180,7 +206,7 @@ Dependabot 还会每周检查 Python 和 GitHub Actions 依赖。每个依赖 PR
 ### 用真实账号（浏览器 driver）
 
 1. 装好 Chromium 或 Chrome，在 `.env` 里设置 `MUSE2API_DRIVER=browser`。
-2. 从已登录 muse.ai 的浏览器导出 cookies。需要 `hatch_sess`、`hatch_vml` 和 `hatch_native_auth_device`；存在时会一并传递 `hatch_gw`，但它可以缺省。
+2. 从已登录 muse.ai 的浏览器导出 cookies。至少需要 `hatch_sess` 和 `hatch_native_auth_device`；`hatch_gw`、`hatch_vml` 如存在会一并传递。建议导入 muse.ai 的全部 cookies（包括 `__Host-` 开头的）。
 3. 通过下面的 Admin API 示例把账号导进来。
 
 ## 接口示例
@@ -207,6 +233,10 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)
 ```
+
+**多轮对话**
+
+对话默认无状态：每个请求都在 muse.ai 开一个新对话，并发送完整的 `messages` 历史，不同客户端不会接进同一个对话。传一个固定的 `user`，同一段对话就会留在同一个对话里，后续只发送新的用户消息，速度更快。这个标识按 API key 隔离，两把 key 传相同的 `user` 也不会混在一起。每个账号同时服务 `MUSE2API_ACCOUNT_MAX_CONCURRENCY` 段对话（默认 4），每段一个标签页；并预先开好 `MUSE2API_WARM_THREADS` 个对话（默认 2），新对话约 5 秒就能回复，而不是 20～40 秒。每个 muse.ai 账号只有一台云端虚拟机，同一账号上的多段对话会互相拖慢：实测一个账号一次一个请求约 5 秒，同时三个各约 20 秒，同时十个要 33～95 秒并有超时。给一个账号多开标签页没有用；10 人左右请准备 3 个以上账号，账号池会把请求分摊过去。
 
 **文生图**
 
@@ -268,7 +298,7 @@ curl http://localhost:18610/v1/videos/task_xxx -H "Authorization: Bearer $KEY"
 ```bash
 curl http://localhost:18610/admin/accounts \
   -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
-  -d '{"label":"acc1","cookies":{"hatch_sess":"...","hatch_gw":"...","hatch_vml":"...","hatch_native_auth_device":"..."}}'
+  -d '{"label":"acc1","cookies":{"hatch_sess":"...","hatch_native_auth_device":"..."}}'
 ```
 
 ### 接口一览
@@ -290,7 +320,14 @@ curl http://localhost:18610/admin/accounts \
 | GET | `/admin/requests` · `/admin/stats?window=1h\|24h\|7d` | 请求日志（可按 `key_id`、`account_id`、`status=2xx\|4xx\|5xx`、`path`、`since` 过滤，`hide_polls` 隐藏轮询）· 聚合统计 |
 | GET | `/admin/extension.zip` | 下载 cookie 导入扩展（需要 admin key） |
 | GET | `/dashboard` | 网页控制台（在浏览器里输入 admin key） |
-| POST | `/v1/responses` | 文本/SSE Responses；`previous_response_id` 和结构化工具续接仅在 `MUSE2API_RESPONSES_TOOLS_ENABLED=true` 时可用 |
+| POST | `/v1/responses` | OpenAI Responses API（流式和非流式）；`previous_response_id` 和结构化工具续接需 `MUSE2API_RESPONSES_TOOLS_ENABLED=true` |
+
+> **仿真函数调用。** muse.ai 没有原生 tool calling，网关把聊天请求里的 `tools`
+> 写进提示词，要求模型用 `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`
+> 或 JSON 代码块发起调用。回复里解析出的调用以 OpenAI `tool_calls` 返回，
+> `finish_reason` 为 `"tool_calls"`，流式和非流式都支持；客户端以 `role: "tool"`
+> 发回的结果会拼进下一轮提示词。模型是否发起调用由它自己决定，`tool_choice`
+> 会被忽略。带 `tools` 的流式请求要先解析完整回复，所以内容在结尾一次性返回。
 
 ### 控制台、API key 与请求日志
 
@@ -318,10 +355,14 @@ curl http://localhost:18610/admin/accounts \
 | `MUSE2API_PUBLIC_BASE` | 空 | 媒体链接的公开 base URL；空时从请求推导 |
 | `MUSE2API_POOL_STRATEGY` | `lru` | 账号调度：`lru` / `round_robin` / `affinity` |
 | `MUSE2API_MAX_FAILOVER` | `2` | 换账号重试的最大次数 |
-| `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `1` | 每个账号的并行请求数（browser driver：每请求一个 tab）；4 比较好用 |
+| `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `4` | 每个账号的并行请求数（browser driver：每请求一个 tab，每个 tab 约占 300 MB 内存） |
+| `MUSE2API_WARM_THREADS` | `2` | 每个账号预先开好的对话数。muse.ai 新对话的第一条回复要 20～40 秒，已开好的对话约 5 秒，所以需要新对话的请求会放进预热好的对话里。每个预热对话多花一条短消息的额度；并发至少要 2 |
 | `MUSE2API_CHROMIUM_PATH` | 自动探测 | 浏览器可执行文件路径 |
-| `MUSE2API_KEEPALIVE_ENABLED` | `false` | 后台定期续期会话 |
-| `MUSE2API_RESPONSES_TOOLS_ENABLED` | `false` | 显式开启基于提示词仿真的结构化工具；真实 Muse 验证前保持关闭 |
+| `MUSE2API_KEEPALIVE_ENABLED` | `true` | 后台定期续期会话并唤醒各账号的 VM |
+| `MUSE2API_KEEPALIVE_INTERVAL` | `600` | 两轮保活之间的秒数 |
+| `MUSE2API_WAKE_CONFIRM_S` | `20` | 唤醒 VM 后最多等多少秒让它报告 `RUNNING` |
+| `MUSE2API_QUOTA_CACHE_S` | `1800` | 额度读数复用多久（秒），过期后才重新问 muse.ai |
+| `MUSE2API_RESPONSES_TOOLS_ENABLED` | `false` | 显式开启 `/v1/responses` 的提示词仿真结构化工具；真实 Muse 验证前保持关闭 |
 | `MUSE2API_RESPONSES_STATE_TTL` | `900` | 进程内保留 Responses ID 和待处理调用的秒数 |
 | `MUSE2API_MATTING_MODEL` | `birefnet-general` | `background: "transparent"` 用的抠图模型（`birefnet-general-lite` 更快） |
 
@@ -330,9 +371,9 @@ curl http://localhost:18610/admin/accounts \
 所有预留模块和未完成的工作都在 **[TODO.md](TODO.md)** 里跟踪，分四组：
 
 - **验证与实测（先做）**：把测试跑通、用真实账号测浏览器 driver、验证图片/视频生成和会话续期。
-- **Driver**：直连 HTTP 协议 driver、会话复用降首字延迟、额度查询。
-- **协议层**：`/v1/responses`、mask 局部重绘、仿真 tool calling。
-- **账号、管理与运维**：cookie 导入浏览器插件、存储后端、按 key 限流、Prometheus 指标。
+- **Driver**：直连 HTTP 协议 driver、会话复用降首字延迟、按额度调度账号。
+- **协议层**：mask 局部重绘。
+- **账号、管理与运维**：存储后端、按 key 限流、Prometheus 指标。
 
 每个任务都写了位置、做法和完成标准。代码里标了 `TODO(contributors)` 的地方是预留的扩展点。
 

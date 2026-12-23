@@ -7,13 +7,23 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .private_files import atomic_private_write, secure_file_mode
 
 DriverName = Literal["mock", "browser", "http"]
 PoolStrategyName = Literal["round_robin", "lru", "affinity"]
+
+# Ad/analytics pixels and payment telemetry a muse.ai page embeds; none is needed to chat.
+DEFAULT_BLOCK_HOSTS = ",".join((
+    "fbthirdpartypixel.com", "connect.facebook.net", "facebook.com",
+    "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+    "googleadservices.com", "googlesyndication.com",
+    "analytics.tiktok.com", "snap.licdn.com", "px.ads.linkedin.com", "bat.bing.com",
+    "static.ads-twitter.com", "ads-twitter.com", "redditstatic.com", "sc-static.net",
+    "stripe.network", "js.stripe.com",
+))
 
 
 class Settings(BaseSettings):
@@ -43,11 +53,11 @@ class Settings(BaseSettings):
     # --- storage ---
     data_dir: Path = Path("data")
     request_log_retention_days: float = Field(
-        default=14, description="Days of /v1/* request history kept in data/requests.db."
+        default=14, description="Days of /v1/* request history kept in data/requests.db.",
     )
     media_retention_days: float = Field(
         default=14, description="Days generated media files are kept in data/media. "
-        "0 disables automatic cleanup."
+        "0 disables automatic cleanup.",
     )
 
     # --- upstream driver ---
@@ -63,12 +73,33 @@ class Settings(BaseSettings):
         description="Proxy for the browser only, e.g. socks5://127.0.0.1:10808 or http://10.144.1.10:8080. "
         "Python's own calls (session renewal) follow http_proxy/https_proxy instead.",
     )
+    browser_block_hosts: str = Field(
+        default=DEFAULT_BLOCK_HOSTS,
+        description="Comma-separated hosts the browser never loads (subdomains included). "
+        "muse.ai pages pull in a dozen ad/analytics pixel iframes and payment telemetry, "
+        "each a separate renderer process per tab; blocking them saves memory and CPU. "
+        "Empty disables.",
+    )
+    browser_site_isolation: bool = Field(
+        default=True,
+        description="Chromium site isolation. False runs a tab's cross-site iframes in the "
+        "tab's own renderer instead of one process each, saving memory; the browser only "
+        "ever visits muse.ai.",
+    )
     browser_profile_dir: Path | None = None
     page_ready_timeout: float = 45.0
+    warm_threads: int = Field(
+        default=2,
+        description="Pre-started muse.ai threads kept per account. A new thread takes muse.ai "
+        "20-40s to answer its first message, a started one about 5s, so a chat that opens a new "
+        "thread goes into a warm one instead. Each costs one extra short message of quota. "
+        "Needs MUSE2API_ACCOUNT_MAX_CONCURRENCY of at least 2; 0 disables.",
+    )
+    warm_prompt: str = Field(default="Hi", description="Message that starts a warm thread.")
 
     # --- timeouts (seconds) ---
     chat_timeout: float = 300.0
-    first_token_timeout: float = 45.0
+    first_token_timeout: float = 75.0
     stream_heartbeat_interval: float = Field(
         default=0.0,
         description="SSE ': keepalive' comment interval while waiting for the first "
@@ -87,7 +118,7 @@ class Settings(BaseSettings):
     # --- account pool ---
     pool_strategy: PoolStrategyName = "affinity"
     pool_acquire_timeout: float = 60.0
-    account_max_concurrency: int = 1
+    account_max_concurrency: int = 4
     account_cooldown: float = 120.0
     max_failover: int = 2
 
@@ -99,8 +130,27 @@ class Settings(BaseSettings):
     )
 
     # --- keepalive (session renewal) ---
-    keepalive_enabled: bool = False
-    keepalive_interval: float = 6 * 3600
+    keepalive_enabled: bool = True
+    keepalive_interval: float = 600
+
+    @field_validator("browser_profile_dir", mode="before")
+    @classmethod
+    def _blank_profile_dir_is_unset(cls, value: object) -> object:
+        """``.env.example`` ships ``MUSE2API_BROWSER_PROFILE_DIR=``; ``Path("")`` would be the
+        working directory, so Chrome would scatter its profile across the repo root."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def block_hosts(self) -> tuple[str, ...]:
+        """``browser_block_hosts`` as clean, de-duplicated host names."""
+        seen: dict[str, None] = {}
+        for raw in self.browser_block_hosts.split(","):
+            host = raw.strip().lower().lstrip("*.").strip(".")
+            if host:
+                seen[host] = None
+        return tuple(seen)
 
     @property
     def media_dir(self) -> Path:

@@ -6,8 +6,8 @@ click.
 
 ## Why this is needed
 
-The four core muse.ai cookies (`hatch_sess`, `hatch_gw`, `hatch_vml`,
-`hatch_native_auth_device`) are all `httpOnly`, which means regular web-page
+The core muse.ai cookies (`hatch_sess`, `hatch_native_auth_device`, plus
+`hatch_gw` / `hatch_vml` when muse.ai sets them) are all `httpOnly`, which means regular web-page
 JavaScript cannot read them. Only a browser extension with the `cookies`
 permission can access them.
 
@@ -49,8 +49,12 @@ expiry.
 
 ## Cookie lifetime
 
-The shortest-lived core cookie is `hatch_vml`, which expires in roughly 2 days.
-Re-import (one click) when the Accounts page shows an expiry warning.
+muse.ai ends a login 30 days after sign-in, and nothing the gateway does extends
+it: the session endpoint re-issues only `hatch_vml` (2 days, renewed every
+keepalive), and the `hatch_sess` copies muse.ai re-issues later carry a fresh
+30-day expiry that the server does not honour. The Accounts page therefore shows
+the sign-in expiry of `hatch_sess` / `hatch_native_auth_device` (whichever is
+earlier). Sign in again and re-import (one click) before it runs out.
 
 ## Languages
 

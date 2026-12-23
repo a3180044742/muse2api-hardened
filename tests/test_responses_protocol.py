@@ -26,15 +26,25 @@ def _enable_tools(client) -> None:
 def _script_gateway(client, *, initial=None, continuation="TOOL_RESULT_OK"):
     prompts = []
 
+    def _select_reply(prompt: str) -> str:
+        if "[Tool Output (" in prompt:
+            return continuation
+        if "tool-selection protocol" in prompt:
+            return initial or ""
+        return continuation
+
     async def scripted(req):
         prompts.append(req.prompt)
-        result = continuation if "[Tool]\n" in req.prompt else (
-            initial if "tool-selection protocol" in req.prompt else continuation)
-        for part in (result or "").splitlines(keepends=True):
+        for part in _select_reply(req.prompt).splitlines(keepends=True):
             if part:
                 yield part
 
+    async def scripted_complete(req):
+        prompts.append(req.prompt)
+        return _select_reply(req.prompt)
+
     client.app.state.services.gateway.chat_stream = scripted
+    client.app.state.services.gateway.chat_complete = scripted_complete
     return prompts
 
 
@@ -82,7 +92,7 @@ def test_structured_tool_continuations(client, auth, mode):
     assert continued.status_code == 200, continued.text
     assert continued.json()["output"][0]["content"][0]["text"] == "TOOL_RESULT_OK"
     assert "[Function call probe_tool:" in prompts[-1]
-    assert "[Tool]\n{\"value\":\"OK\"}" in prompts[-1]
+    assert "[Tool Result]\n[Tool Output (probe_tool)]\n{\"value\":\"OK\"}" in prompts[-1]
 
 
 @pytest.mark.parametrize("choice", ["auto", "required", {"type": "function", "name": "probe_tool"}])

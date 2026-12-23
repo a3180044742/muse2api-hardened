@@ -35,7 +35,7 @@ class JsonAccountStore:
 
     async def save(self, accounts: list[Account]) -> None:
         payload = json.dumps(
-            [self._private_dump(a) for a in accounts], ensure_ascii=False, indent=2
+            [self._private_dump(a) for a in accounts], ensure_ascii=False, indent=2,
         )
         async with self._lock:
             await asyncio.to_thread(self._atomic_write, payload)
@@ -44,7 +44,7 @@ class JsonAccountStore:
         atomic_private_write(self.path, payload, prefix=".accounts.")
 
     @staticmethod
-    def _private_dump(account: Account) -> dict:
+    def _private_dump(account: Account) -> dict[str, object]:
         data = account.model_dump(mode="json")
         if data.get("last_error"):
             data["last_error"] = redact_secrets(data["last_error"], limit=500)

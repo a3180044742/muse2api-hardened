@@ -31,6 +31,16 @@ def q(value: str) -> str:
     return json.dumps(value)
 
 
+# Exclude right-aligned user message groups (.ms-auto) and composer elements
+# (form): while a large attachment is uploading, muse.ai renders the user's
+# file card as a <div> with ``hatch-agent-bubble-bg`` before turning it into a
+# <button>, which would otherwise be mistaken for an assistant reply.
+_AGENT_BUBBLES_JS = (
+    f"[...document.querySelectorAll({q(AGENT_BUBBLE)})]"
+    ".filter(e => !e.closest('.ms-auto') && !e.closest('form'))"
+)
+
+
 PAGE_STATE = f"""(() => {{
   const body = document.body ? document.body.innerText : '';
   const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
@@ -58,7 +68,7 @@ SOFT_NEW_THREAD = """(() => {
 FRESH_THREAD = f"""(() => {{
   const page = {PAGE_STATE};
   return page.ready && page.path === '/thread/new'
-         && document.querySelectorAll({q(AGENT_BUBBLE)}).length === 0;
+         && ({_AGENT_BUBBLES_JS}).length === 0;
 }})()"""
 
 # Snapshot of the conversation used to detect new output after sending.
@@ -68,7 +78,7 @@ CHAT_STATE = f"""(() => {{
     return (s.overflowY === 'auto' || s.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 50;
   }});
   scrollers.forEach(e => {{ e.scrollTop = e.scrollHeight; }});
-  const bubbles = [...document.querySelectorAll({q(AGENT_BUBBLE)})];
+  const bubbles = {_AGENT_BUBBLES_JS};
   const last = bubbles.length ? (bubbles[bubbles.length - 1].innerText || '').trim() : '';
   const lastHtml = bubbles.length ? (bubbles[bubbles.length - 1].innerHTML || '') : '';
   const atts = [...document.querySelectorAll({q(ATTACHMENT)})].map(a => {{
@@ -111,7 +121,7 @@ DENY_APPROVALS = f"""(() => {{
 # bubble for every candidate URL (anchor hrefs, media element srcs incl. blob:,
 # and bare URLs in the text) and returns the bubble HTML for diagnostics.
 LAST_BUBBLE_MEDIA = f"""(() => {{
-  const bubbles = [...document.querySelectorAll({q(AGENT_BUBBLE)})];
+  const bubbles = {_AGENT_BUBBLES_JS};
   const b = bubbles.length ? bubbles[bubbles.length - 1] : null;
   if (!b) return {{ links: [], html: '' }};
   const urls = [];
@@ -181,6 +191,46 @@ def fetch_as_base64(url: str) -> str:
     return {{ ok: true, mime: b.type || '', b64: btoa(s) }};
   }} catch (e) {{ return {{ ok: false, err: String(e) }}; }}
 }})()"""
+
+
+# ---------------------------------------------------------------- full-resolution
+# The chat bubble renders a ~500px preview of a generated image; the original
+# (e.g. 3840x2160) is only loaded inside the lightbox viewer that opens when the
+# bubble is clicked (aria-label "Open generated image ..."). These three scripts
+# open that viewer, read the largest <img> it shows, and close it again.
+OPEN_FULLRES_PREVIEW = """(() => {
+  const btns = [...document.querySelectorAll('button[aria-label^="Open generated image"]')];
+  const b = btns[btns.length - 1];
+  if (!b) return 'missing';
+  b.click();
+  return 'clicked';
+})()"""
+
+# Largest image inside the open lightbox, or null when the dialog is not up yet
+# or only shows the same small preview.
+VIEWER_FULLRES_IMG = """(() => {
+  const dlg = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
+    .find(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
+  if (!dlg) return null;
+  let best = null;
+  for (const i of dlg.querySelectorAll('img')) {
+    const w = i.naturalWidth || 0, h = i.naturalHeight || 0;
+    if (w >= 1000 && h >= 1000 * 0.2 && (!best || w * h > best.w * best.h)) {
+      best = {src: i.currentSrc || i.src || '', w, h};
+    }
+  }
+  return best;
+})()"""
+
+CLOSE_FULLRES_VIEWER = """(() => {
+  const dlg = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
+    .find(e => e.getClientRects().length > 0);
+  if (!dlg) return 'none';
+  const c = [...dlg.querySelectorAll('button,[role=button]')]
+    .find(b => /^(close|关闭|關閉)$/i.test((b.getAttribute('aria-label') || '').trim()));
+  if (c) { c.click(); return 'closed'; }
+  return 'no-close';
+})()"""
 
 
 # ---------------------------------------------------------------- quota

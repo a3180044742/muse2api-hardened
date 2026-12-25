@@ -18,6 +18,18 @@
 
 ---
 
+[![muse2api × Mozhenzhen](docs/images/mozhenzhen-en-3x1-muse2api.jpg)](https://mozhenzhen.com/go/muse2api)
+
+**Partner Pick: Stop overpaying for AI — verify models, compare real API & coding plan costs, and find free credits on [Mozhenzhen](https://mozhenzhen.com/go/muse2api) before you pay:**
+
+- **Overpaying for APIs or coding plans? [Price & Plans]** 1,970+ models · 490K+ quotes across 10,900+ relays & 163 regional official plans — see which option actually costs less for your usage.
+- **Worried about fake or nerfed endpoints? [Verification]** 167K+ public fingerprint verification reports, benchmark checks, and real developer reviews to spot model swaps before you pay.
+- **Looking for free developer credits? [Free Tiers]** Daily updated official free tiers, promos, and community relay hubs — backed by an open GitHub dataset.
+- **Query inside Claude Code, Cursor, or your agent? [Zero-Key MCP & OSS Hub]** 15 read-only zero-key MCP tools, Agent Skill, plus 6,700+ AI apps (5,400+ open-source).
+- **100% Free for Users · Mozhenzhen doesn't sell AI services — rankings & checks are strictly data-driven** Check now: [mozhenzhen.com](https://mozhenzhen.com/go/muse2api)
+
+---
+
 ## Contents
 
 - [Overview](#overview)
@@ -195,6 +207,10 @@ To build from source instead:
 docker compose up -d --build
 ```
 
+The image uses `chromium-headless-shell` with site isolation off to save space and memory (override with `MUSE2API_BROWSER_SITE_ISOLATION=true`).
+
+The image runs as a non-root user without a setuid sandbox helper, so Chromium needs `--no-sandbox` there (`MUSE2API_CHROMIUM_NO_SANDBOX=1` is set by default in this fork's `Dockerfile` and can be overridden in `.env`). The browser only ever visits muse.ai and the port is bound to localhost, so the sandbox buys little inside the container.
+
 ### Image publishing and updates
 
 GitHub Actions runs Ruff and the Python 3.10/3.12 test matrix before publishing an image to GHCR. In this hardened fork, pushes to `main` publish `ghcr.io/a3180044742/muse2api-hardened:main` and an immutable `sha-<commit>` tag; `v*` tags publish the matching release tag and commit tag. Deploy the commit digest, not the moving `main` tag. Configure GHCR package visibility or pull access outside the repository; never put account cookies or API keys in the image. Publishing does not deploy: a cloud updater must pull a candidate, run health and protocol checks, and promote only after they pass.
@@ -245,6 +261,10 @@ curl http://localhost:18610/v1/images/generations \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"prompt":"A cyberpunk street on a rainy night","size":"16:9","response_format":"url"}'
 ```
+
+**Resolution**
+
+muse.ai renders a generated image in the chat as a ~500px preview and keeps the full-size file behind the click-to-open viewer. With `MUSE2API_IMAGE_FULLRES=true` (default) the gateway opens that viewer after each generation and returns the original instead — 2048x1152 by default for 16:9, or whatever size you ask for in the prompt (`4K, 3840x2160`). If the viewer does not show a larger image within `MUSE2API_IMAGE_FULLRES_WAIT` seconds, the preview is returned instead. Set `MUSE2API_IMAGE_FULLRES=false` to keep the old behaviour. The `size` parameter only selects the aspect ratio.
 
 **Transparent background**
 
@@ -365,6 +385,8 @@ All settings come from environment variables (prefix `MUSE2API_`) or a `.env` fi
 | `MUSE2API_MAX_FAILOVER` | `2` | Maximum number of retries on another account |
 | `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `4` | Parallel requests per account (browser driver: one tab each, about 300 MB of memory per tab) |
 | `MUSE2API_WARM_THREADS` | `2` | Pre-started threads kept per account. A new muse.ai thread takes 20-40s to answer its first message, a started one about 5s, so chats that need a new thread go into a warm one. Each costs one extra short message of quota; needs a concurrency of at least 2 |
+| `MUSE2API_OVERFLOW_THRESHOLD_CHARS` | `350000` | Prompt length (chars) above which older turns or an oversized final turn are attached as `.txt` files instead of stuffed into the chat textarea (`0` disables) |
+| `MUSE2API_OVERFLOW_KEEP_RECENT_CHARS` | `120000` | Inline character budget reserved for the newest turns when long-context overflow triggers |
 | `MUSE2API_CHROMIUM_PATH` | auto-detected | Path to the browser executable |
 | `MUSE2API_KEEPALIVE_ENABLED` | `true` | Periodically renew sessions and wake each account's VM in the background |
 | `MUSE2API_KEEPALIVE_INTERVAL` | `600` | Seconds between keepalive rounds |

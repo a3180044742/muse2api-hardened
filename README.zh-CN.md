@@ -18,6 +18,18 @@
 
 ---
 
+[![muse2api × 模真真](docs/images/mozhenzhen-zh-3x1-muse2api.jpg)](https://mozhenzhen.com/go/muse2api)
+
+**合作推荐：买 AI 别花冤枉钱！怕买贵？怕假模型？怕买错套餐或被坑？花钱前先查【[模真真](https://mozhenzhen.com/go/muse2api)】**
+
+- **怕买贵或选错套餐？【比价 · 套餐】** 1,970+ 模型 · 49 万+ 报价，API 中转、包月 Coding 套餐按用量划算度与 163 地区官方订阅/礼品卡同台算清。
+- **怕买到掺假、降智模型？【验真 · 口碑】** 10,900+ 中转站 · 16.7 万+ 公开验真报告 + 画鹈鹕模型实测对比，看真实口碑、查套壳降智。
+- **怕买号踩坑或不知道怎么开？【买号 · 指南】** 2,500+ 号商 · 4.9 万+ 商品（成品号/代充/席位），看清价格质保，另附主流 AI 开通与使用指南。
+- **想找免费额度或让 AI 助手直接查？【羊毛 · MCP】** 每日更新官方免费额度与公益站合集，收录 6,700+ AI 软件（含 5,400+ 开源），开放免密钥 MCP & Skill 一键接入。
+- **对用户全部免费 · 自己不卖任何 AI 服务，排名与验真只看数据** 去查一查：[mozhenzhen.com](https://mozhenzhen.com/go/muse2api)
+
+---
+
 ## 目录
 
 - [简介](#简介)
@@ -195,6 +207,8 @@ docker run -d \
 docker compose up -d --build
 ```
 
+镜像以非 root 用户运行，而 Debian 的 `chromium` 包不带 setuid 沙箱助手，容器内的 Chromium 需要加 `--no-sandbox` 才能启动（本分支的 `Dockerfile` 默认已设置 `MUSE2API_CHROMIUM_NO_SANDBOX=1`，如需覆盖可在 `.env` 中配置）。浏览器只访问 muse.ai，端口也只绑在 localhost，容器内不开沙箱损失很小。
+
 ### 镜像发布与更新
 
 GitHub Actions 会先运行 Ruff 和 Python 3.10/3.12 测试矩阵，再发布 GHCR 镜像。在这个 hardened fork 中，推送到 `main` 会发布 `ghcr.io/a3180044742/muse2api-hardened:main` 和不可变的 `sha-<commit>` 标签；`v*` 标签会发布对应版本和 commit 标签。部署时固定使用提交 digest，不使用会移动的 `main`。在仓库外配置 GHCR 包可见性或拉取权限；镜像中不要放账号 Cookie 或 API key。流水线只负责构建发布，不负责直接部署；云端更新器应先拉取候选镜像、执行健康和协议检查，通过后再晋级。
@@ -245,6 +259,10 @@ curl http://localhost:18610/v1/images/generations \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"prompt":"A cyberpunk street on a rainy night","size":"16:9","response_format":"url"}'
 ```
+
+**分辨率**
+
+muse.ai 把生成图以约 500px 的预览显示在对话里，完整尺寸的文件在点击预览后打开的查看器中。`MUSE2API_IMAGE_FULLRES=true`（默认）时，网关在每次生成后打开该查看器并返回原图——16:9 默认 2048x1152，prompt 里写明尺寸（如 `4K, 3840x2160`）则按要求的出。查看器在 `MUSE2API_IMAGE_FULLRES_WAIT` 秒内没有出现更大的图时，返回预览图。设为 `false` 恢复旧行为。`size` 参数只决定宽高比。
 
 **透明背景**
 
@@ -357,6 +375,8 @@ curl http://localhost:18610/admin/accounts \
 | `MUSE2API_MAX_FAILOVER` | `2` | 换账号重试的最大次数 |
 | `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `4` | 每个账号的并行请求数（browser driver：每请求一个 tab，每个 tab 约占 300 MB 内存） |
 | `MUSE2API_WARM_THREADS` | `2` | 每个账号预先开好的对话数。muse.ai 新对话的第一条回复要 20～40 秒，已开好的对话约 5 秒，所以需要新对话的请求会放进预热好的对话里。每个预热对话多花一条短消息的额度；并发至少要 2 |
+| `MUSE2API_OVERFLOW_THRESHOLD_CHARS` | `350000` | 超过该字符数的长对话会自动将早期历史（或过大的末条消息）以 `.txt` 附件上传，避开 muse.ai 输入框约 70 万字符限制（`0` 关闭） |
+| `MUSE2API_OVERFLOW_KEEP_RECENT_CHARS` | `120000` | 触发长上下文附件溢出时，保留在输入框内联发送的最新对话字符预算 |
 | `MUSE2API_CHROMIUM_PATH` | 自动探测 | 浏览器可执行文件路径 |
 | `MUSE2API_KEEPALIVE_ENABLED` | `true` | 后台定期续期会话并唤醒各账号的 VM |
 | `MUSE2API_KEEPALIVE_INTERVAL` | `600` | 两轮保活之间的秒数 |

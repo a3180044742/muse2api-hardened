@@ -36,8 +36,9 @@ log = logging.getLogger(__name__)
 router = APIRouter(tags=["responses"], dependencies=[Depends(require_api_key)])
 
 
-def _approx_tokens(text: str) -> int:
-    return max(1, len(text) // 4)
+def _approx_tokens(text_or_chars: str | int) -> int:
+    n = text_or_chars if isinstance(text_or_chars, int) else len(text_or_chars)
+    return max(1, n // 4)
 
 
 def _sse(payload: dict[str, Any] | str) -> bytes:
@@ -355,7 +356,7 @@ def _function_call_item(call: dict[str, Any], *, status: str = "completed") -> d
     return {**call, "status": status}
 
 
-def _usage(input_text: str, output_text: str) -> dict[str, Any]:
+def _usage(input_text: str | int, output_text: str) -> dict[str, Any]:
     i, o = _approx_tokens(input_text), _approx_tokens(output_text)
     return {"input_tokens": i, "output_tokens": o, "total_tokens": i + o,
             "input_tokens_details": {"cached_tokens": 0},
@@ -363,7 +364,7 @@ def _usage(input_text: str, output_text: str) -> dict[str, Any]:
 
 
 def _response_object(resp_id: str, msg_id: str, created: int, model: str, text: str,
-                     input_text: str, *, status: str = "completed",
+                     input_text: str | int, *, status: str = "completed",
                      output: list[dict[str, Any]] | None = None,
                      tools: list[dict[str, Any]] | None = None,
                      tool_choice: Any = None) -> dict[str, Any]:
@@ -381,7 +382,7 @@ def _response_object(resp_id: str, msg_id: str, created: int, model: str, text: 
 
 
 def _failed_event(resp_id: str, msg_id: str, created: int, model: str,
-                  input_text: str, sequence: int, error: dict[str, Any]) -> bytes:
+                  input_text: str | int, sequence: int, error: dict[str, Any]) -> bytes:
     response = _response_object(resp_id, msg_id, created, model, "", input_text,
                                 status="failed", output=[])
     response["error"] = error
@@ -456,11 +457,19 @@ async def create_response(body: ResponseRequest, request: Request,
     conversation_messages = list(messages)
     if tools_enabled and tools and tool_choice in {"auto", "required", "named"}:
         messages.append({"role": "system", "content": _tool_instruction(tools, effective_choice)})
-    flat = flatten_messages(messages)
-    if not flat.text and not flat.images:
+    flat = flatten_messages(
+        messages,
+        overflow_threshold_chars=svc.settings.overflow_threshold_chars,
+        overflow_keep_recent_chars=svc.settings.overflow_keep_recent_chars,
+    )
+    if not flat.text and not flat.images and not flat.attachments:
         raise InvalidRequest("input contains no text or images")
 
     images = [InputImage(*(await load_image_ref(ref))) for ref in flat.images]
+    images.extend(
+        InputImage(data=att.text.encode("utf-8"), mime="text/plain", filename=att.filename)
+        for att in flat.attachments
+    )
     reserved_call_ids: set[str] = set()
     if previous is not None and consumed_call_ids:
         if not svc.responses.reserve_calls(owner_id, previous.response_id, consumed_call_ids):
@@ -475,7 +484,7 @@ async def create_response(body: ResponseRequest, request: Request,
         timeout=svc.settings.chat_timeout,
         first_token_timeout=svc.settings.first_token_timeout,
         conversation_hint=(
-            None if (tools_enabled and tools) or previous is not None
+            None if (tools_enabled and tools) or previous is not None or flat.attachments
             else conversation_key(request, body.user)
         ),
         turns=message_turns(messages),
@@ -526,7 +535,7 @@ async def create_response(body: ResponseRequest, request: Request,
                 svc.responses.consume_calls(owner_id, previous.response_id, consumed_call_ids)
             call_output = [_function_call_item(tool_call)]
             if not body.stream:
-                return _response_object(resp_id, msg_id, created, model_name, "", flat.text,
+                return _response_object(resp_id, msg_id, created, model_name, "", flat.total_chars,
                                         output=call_output, tools=tools,
                                         tool_choice=effective_choice)
             return StreamingResponse(_tool_events(resp_id, created, model_name, tool_call,
@@ -554,7 +563,7 @@ async def create_response(body: ResponseRequest, request: Request,
             await save_text_state(text)
             if previous is not None and consumed_call_ids:
                 svc.responses.consume_calls(owner_id, previous.response_id, consumed_call_ids)
-            return _response_object(resp_id, msg_id, created, model_name, text, flat.text,
+            return _response_object(resp_id, msg_id, created, model_name, text, flat.total_chars,
                                     tools=tools, tool_choice=effective_choice)
         except BaseException:
             if reserved_call_ids and previous is not None:
@@ -579,14 +588,14 @@ async def create_response(body: ResponseRequest, request: Request,
         try:
             yield _sse({"type": "response.created", "sequence_number": seq,
                         "response": _response_object(resp_id, msg_id, created, model_name,
-                                                     "", flat.text, status="in_progress",
+                                                     "", flat.total_chars, status="in_progress",
                                                      tools=tools, tool_choice=effective_choice)})
             seq += 1
             # The official SDK builds its accumulated snapshot from item/part
             # lifecycle events, so emit them around the text deltas.
             yield _sse({"type": "response.in_progress", "sequence_number": seq,
                         "response": _response_object(resp_id, msg_id, created, model_name,
-                                                     "", flat.text, status="in_progress",
+                                                     "", flat.total_chars, status="in_progress",
                                                      tools=tools, tool_choice=effective_choice)})
             seq += 1
             yield _sse({"type": "response.output_item.added", "sequence_number": seq,
@@ -649,16 +658,16 @@ async def create_response(body: ResponseRequest, request: Request,
             seq += 1
             yield _sse({"type": "response.completed", "sequence_number": seq,
                         "response": _response_object(resp_id, msg_id, created, model_name,
-                                                     produced, flat.text, tools=tools,
+                                                     produced, flat.total_chars, tools=tools,
                                                      tool_choice=effective_choice)})
         except Muse2APIError as exc:
             if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
-            yield _failed_event(resp_id, msg_id, created, model_name, flat.text, seq, exc.to_body()["error"])
+            yield _failed_event(resp_id, msg_id, created, model_name, flat.total_chars, seq, exc.to_body()["error"])
         except Exception as exc:  # noqa: BLE001
             if reserved_call_ids and previous is not None:
                 svc.responses.release_calls(owner_id, previous.response_id, reserved_call_ids)
-            yield _failed_event(resp_id, msg_id, created, model_name, flat.text, seq,
+            yield _failed_event(resp_id, msg_id, created, model_name, flat.total_chars, seq,
                                {"message": "internal error", "type": "server_error",
                                 "code": "internal_error"})
             log.error("responses stream crashed (%s)", type(exc).__name__)

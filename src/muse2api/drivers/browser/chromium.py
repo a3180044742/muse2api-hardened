@@ -25,10 +25,11 @@ _CANDIDATES = (
     "google-chrome",
     "google-chrome-stable",
     "/usr/bin/chromium",
+    "chromium-headless-shell",
+    "/usr/lib/chromium/chromium-headless-shell",
     "/snap/bin/chromium",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 )
-_IN_DOCKER = os.path.exists("/.dockerenv")
 
 
 def find_chromium(configured: str = "") -> str:
@@ -83,7 +84,8 @@ def is_chrome_process(proc: ProcessInfo) -> bool:
     tokens = cmdline.split()
     exe = tokens[0].strip('"').replace("\\", "/").rsplit("/", 1)[-1] if tokens else ""
     return (exe in ("chrome", "chromium", "chrome.exe", "chromium.exe",
-                    "google-chrome", "google-chrome-stable")
+                    "google-chrome", "google-chrome-stable",
+                    "headless_shell", "chrome-headless-shell", "chromium-headless-shell")
             or "chrome.exe" in cmdline or "chromium.exe" in cmdline)
 
 
@@ -345,10 +347,11 @@ class ChromiumProcess:
                          "--disable-features=IsolateOrigins,site-per-process"]
         if self.headless:
             args[1:1] = ["--headless=new", "--disable-gpu"]
-        # Docker's default seccomp profile blocks the user-namespace operation
-        # Chromium needs for its setuid sandbox. The browser is already isolated
-        # in its own container; keep the sandbox for regular host deployments.
-        if hasattr(os, "geteuid") and (os.geteuid() == 0 or _IN_DOCKER):
+        # Root never gets a sandbox; a non-root container user additionally needs
+        # MUSE2API_CHROMIUM_NO_SANDBOX=1 when the image lacks the setuid
+        # chromium-sandbox helper (the Dockerfile sets it by default).
+        if (hasattr(os, "geteuid") and os.geteuid() == 0) or os.environ.get(
+                "MUSE2API_CHROMIUM_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
             args.insert(1, "--no-sandbox")
         return args
 
@@ -398,6 +401,10 @@ class ChromiumProcess:
 
     async def start(self) -> str:
         """Start (or attach to an already running) Chromium; return the browser ws URL."""
+        if not self.headless and "headless" in Path(self.executable).name:
+            message = (f"{self.executable} cannot open a window; set MUSE2API_HEADLESS=true "
+                       "or point MUSE2API_CHROMIUM_PATH at a full Chromium")
+            raise RuntimeError(message)
         if url := await self.browser_ws_url():
             log.info("attached to existing Chromium on port %s", self.port)
             return url

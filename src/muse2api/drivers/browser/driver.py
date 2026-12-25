@@ -558,10 +558,13 @@ class BrowserDriver(MuseDriver):
             return False
         try:
             page: dict[str, Any] = await tab.session.evaluate(dom.PAGE_STATE) or {}
+            if not page.get("hasInput"):
+                self._raise_if_disconnected(page.get("head") or "")
+                return False
             state = await self._state(tab)
         except CDPError:
             return False
-        if not (page.get("hasInput") and "Connecting..." not in (page.get("head") or "")):
+        if "Connecting..." in (page.get("head") or ""):
             return False
         return not self._chat_blocked(state)
 
@@ -582,12 +585,29 @@ class BrowserDriver(MuseDriver):
                     return True
         return False
 
+    _BLOCKED_LOGIN_GRACE = 3.0
+
+    @staticmethod
+    def _raise_if_disconnected(text: str) -> None:
+        low = (text or "").lower()
+        if any(h in low for h in dom.DISCONNECTED_HINTS):
+            message = "muse.ai disconnected this account; reconnect or replace it"
+            raise UpstreamAuthError(message)
+
+    @staticmethod
+    def _raise_if_login(text: str) -> None:
+        low = (text or "").lower()
+        if any(h in low for h in dom.LOGIN_HINTS):
+            message = "muse.ai redirected to login; cookies are no longer valid"
+            raise UpstreamAuthError(message)
+
     async def _new_thread(self, tab: Tab) -> None:
         self._forget(tab)
         if await self._soft_new_thread(tab):
             return
         await tab.session.send("Page.navigate", {"url": muse.NEW_THREAD_URL})
-        deadline = time.monotonic() + self.settings.page_ready_timeout
+        started = time.monotonic()
+        deadline = started + self.settings.page_ready_timeout
         state: dict[str, Any] = {}
         while time.monotonic() < deadline:
             await asyncio.sleep(0.25)
@@ -599,10 +619,13 @@ class BrowserDriver(MuseDriver):
                 # silently take this request's prompt.
                 if state.get("ready") and state.get("path") == "/thread/new":
                     return
-        head = (state.get("head") or "").lower()
-        if any(h in head for h in dom.LOGIN_HINTS):
-            message = "muse.ai redirected to login; cookies are no longer valid"
-            raise UpstreamAuthError(message)
+                head = state.get("head") or ""
+                self._raise_if_disconnected(head)
+                if (time.monotonic() - started) >= self._BLOCKED_LOGIN_GRACE:
+                    self._raise_if_login(head)
+        head = state.get("head") or ""
+        self._raise_if_disconnected(head)
+        self._raise_if_login(head)
         message = "muse.ai page did not become ready"
         raise UpstreamTimeout(message)
 
@@ -679,6 +702,8 @@ class BrowserDriver(MuseDriver):
             if hit != tab.quota_note:
                 tab.quota_note = hit
                 log.info("ignoring quota marker outside completed reply for account %s", tab.account_id)
+        if not state.get("lastText") and not state.get("generating"):
+            self._raise_if_disconnected(tail)
         return state
 
     async def _prepare(self, tab: Tab, prompt: str, images: list[InputImage]) -> dict[str, Any]:
@@ -1214,6 +1239,10 @@ class BrowserDriver(MuseDriver):
         new_atts = st.get("attachments", [])[ctx["base_atts"]:]
         fresh = self._fresh_attachment(new_atts, kind)
         if fresh is not None:
+            if fresh.get("preview_only") and st.get("generating"):
+                ctx["busy"] = True
+                ctx["text_done_at"] = None
+                return "continue", None
             return "fresh", fresh
         ctx["busy"] = bool(st.get("generating")) or self._has_pending_attachment(new_atts, kind)
         # An attachment node for this kind is on the page but its (blob) src
@@ -1300,9 +1329,18 @@ class BrowserDriver(MuseDriver):
                 log.warning("full-res download failed (%s); falling back to the preview",
                             (res or {}).get("err"))
                 att = preview
+        elif kind == "video" and att.get("preview_only"):
+            viewer_att = await self._extract_viewer_video(tab, att)
+            if viewer_att is None:
+                message = "video player did not load inside viewer"
+                raise UpstreamError(message)
+            att = viewer_att
         res = await self._fetch_media(tab, att["src"])
         if not (res or {}).get("ok"):
             message = f"failed to download generated {kind}: {(res or {}).get('err')}"
+            raise UpstreamError(message)
+        if kind == "video" and (res.get("mime") or "").lower().startswith("image/"):
+            message = "upstream returned an image preview instead of a video stream"
             raise UpstreamError(message)
         return self._media_result(res, att, kind)
 
@@ -1320,6 +1358,40 @@ class BrowserDriver(MuseDriver):
 
     _FULLRES_POLL = 0.4
 
+    async def _read_from_viewer(
+        self,
+        tab: Tab,
+        open_script: str,
+        read_script: str,
+        wait: float,
+        *,
+        accept: Callable[[dict[str, Any]], bool],
+        label: str,
+        fallback_on_timeout: bool = False,
+    ) -> dict[str, Any] | None:
+        """Open the lightbox viewer, poll until ``accept`` matches, and always close it."""
+        try:
+            opened = await tab.session.evaluate(open_script, timeout=10)
+            if opened != "clicked":
+                return None
+            deadline = time.monotonic() + wait
+            fallback: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                await asyncio.sleep(self._FULLRES_POLL)
+                found = await tab.session.evaluate(read_script, timeout=10)
+                if isinstance(found, dict) and found.get("src"):
+                    if accept(found):
+                        return found
+                    if fallback_on_timeout:
+                        fallback = found
+            return fallback
+        except CDPError as exc:
+            log.warning("%s skipped: %s", label, exc)
+            return None
+        finally:
+            with contextlib.suppress(CDPError):
+                await tab.session.evaluate(dom.CLOSE_FULLRES_VIEWER, timeout=10)
+
     async def _upgrade_to_fullres(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
         """Replace a preview attachment with the original shown in the lightbox viewer.
 
@@ -1332,27 +1404,38 @@ class BrowserDriver(MuseDriver):
         if not self.settings.image_fullres:
             return None
         preview_w = int(att.get("w") or 0)
-        try:
-            opened = await tab.session.evaluate(dom.OPEN_FULLRES_PREVIEW, timeout=10)
-            if opened != "clicked":
-                return None
-            deadline = time.monotonic() + self.settings.image_fullres_wait
-            best: dict[str, Any] | None = None
-            while time.monotonic() < deadline:
-                await asyncio.sleep(self._FULLRES_POLL)
-                found = await tab.session.evaluate(dom.VIEWER_FULLRES_IMG, timeout=10)
-                if isinstance(found, dict) and found.get("src") and found.get("w", 0) > preview_w:
-                    best = found
-                    break
-            if best is None:
-                return None
-            return {**att, "src": best["src"], "w": int(best["w"]), "h": int(best["h"])}
-        except CDPError as exc:
-            log.warning("full-res upgrade skipped: %s", exc)
+        best = await self._read_from_viewer(
+            tab,
+            dom.OPEN_FULLRES_PREVIEW,
+            dom.VIEWER_FULLRES_IMG,
+            self.settings.image_fullres_wait,
+            accept=lambda f: int(f.get("w") or 0) > preview_w,
+            label="full-res upgrade",
+        )
+        if best is None:
             return None
-        finally:
-            with contextlib.suppress(CDPError):
-                await tab.session.evaluate(dom.CLOSE_FULLRES_VIEWER, timeout=10)
+        return {**att, "src": best["src"], "w": int(best["w"]), "h": int(best["h"])}
+
+    async def _extract_viewer_video(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
+        """Open the lightbox viewer for a poster-only video card and read the <video> src."""
+        found = await self._read_from_viewer(
+            tab,
+            dom.OPEN_VIDEO_PREVIEW,
+            dom.VIEWER_VIDEO,
+            self.settings.image_fullres_wait,
+            accept=lambda f: int(f.get("w") or 0) > 0,
+            label="video viewer extraction",
+            fallback_on_timeout=True,
+        )
+        if found is None:
+            return None
+        return {
+            **att,
+            "preview_only": False,
+            "src": found["src"],
+            "w": int(found.get("w") or 0),
+            "h": int(found.get("h") or 0),
+        }
 
     async def _generate(self, account: Account, prompt: str, images: list[InputImage],
                         kind: str, timeout: float, *,
@@ -1371,6 +1454,9 @@ class BrowserDriver(MuseDriver):
             await self._close_tab(tab)
             message = f"browser error: {exc}"
             raise UpstreamError(message) from exc
+        except Exception:
+            tab.stale = True
+            raise
         finally:
             await self._checkin(tab)
 

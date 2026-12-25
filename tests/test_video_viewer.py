@@ -1,0 +1,181 @@
+"""Regression tests for lightbox-backed video cards and disconnected-account detection."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import itertools
+
+import pytest
+
+from muse2api.accounts import Account
+from muse2api.config import Settings
+from muse2api.drivers.base import VideoRequest
+from muse2api.drivers.browser import dom
+from muse2api.drivers.browser.driver import BrowserDriver, _Tab
+from muse2api.errors import UpstreamAuthError, UpstreamError
+
+
+class _FakeSession:
+    closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def driver(tmp_path, monkeypatch) -> BrowserDriver:
+    drv = BrowserDriver(Settings(_env_file=None, data_dir=tmp_path, account_max_concurrency=2))  # type: ignore[call-arg]
+    ids = itertools.count()
+
+    async def fake_open(account: Account) -> _Tab:
+        return _Tab(account.id, "ctx", f"t{next(ids)}", _FakeSession())  # type: ignore[arg-type]
+
+    monkeypatch.setattr(drv, "_open_tab", fake_open)
+    return drv
+
+
+@pytest.fixture
+def fast(monkeypatch):
+    import muse2api.drivers.browser.driver as mod
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(mod.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(BrowserDriver, "_FULLRES_POLL", 0)
+
+
+VIDEO_CARD = {
+    "tid": "hatch-chat-attachment-presentation-video",
+    "kind": "video",
+    "preview_only": True,
+    "src": "blob:poster-img",
+    "w": 498,
+    "h": 280,
+}
+MP4_B64 = base64.b64encode(b"\x00\x00\x00 ftypisom").decode()
+
+
+class _VideoViewerSession(_FakeSession):
+    def __init__(self, *, viewer_video: dict | None, mime: str = "video/mp4") -> None:
+        self.viewer_video = viewer_video
+        self.mime = mime
+        self.calls: list[str] = []
+
+    async def evaluate(self, expr, **_):
+        self.calls.append(expr)
+        if expr == dom.OPEN_VIDEO_PREVIEW:
+            return "clicked"
+        if expr == dom.VIEWER_VIDEO:
+            return self.viewer_video
+        if expr == dom.CLOSE_FULLRES_VIEWER:
+            return "closed"
+        if expr.startswith("(async () => {") and "fetch(" in expr:
+            if self.viewer_video and self.viewer_video.get("src") in expr:
+                return {"ok": True, "mime": self.mime, "b64": MP4_B64}
+            return {"ok": True, "mime": "image/png", "b64": base64.b64encode(b"PNG").decode()}
+        return {}
+
+
+async def test_wait_media_waits_for_generating_false_on_preview_video_card(driver, fast):
+    states = [
+        {"agentCount": 1, "lastText": "Generating...", "generating": True,
+         "attachments": [VIDEO_CARD], "tail": ""},
+        {"agentCount": 1, "lastText": "Here is your video", "generating": False,
+         "attachments": [VIDEO_CARD], "tail": ""},
+    ]
+
+    class _PollSession(_FakeSession):
+        def __init__(self) -> None:
+            self.idx = 0
+
+        async def evaluate(self, expr, **_):
+            if expr == dom.CHAT_STATE:
+                out = states[min(self.idx, len(states) - 1)]
+                self.idx += 1
+                return out
+            return {}
+
+    tab = _Tab("a0", "ctx", "t", _PollSession())  # type: ignore[arg-type]
+    att = await driver._wait_media(
+        tab, {"agentCount": 0, "attachments": []}, "video", 30,
+        on_progress=None, cancel=None,
+    )
+    assert att == VIDEO_CARD
+    assert tab.session.idx == 2  # type: ignore[attr-defined]
+
+
+async def test_download_opens_video_lightbox_and_fetches_mp4(driver, fast):
+    sess = _VideoViewerSession(viewer_video={"src": "blob:mp4-stream", "w": 1280, "h": 720})
+    tab = _Tab("a0", "ctx", "t", sess)  # type: ignore[arg-type]
+    res = await driver._download(tab, dict(VIDEO_CARD), "video")
+    assert res.data.startswith(b"\x00\x00\x00 ftyp")
+    assert res.mime == "video/mp4"
+    assert (res.width, res.height) == (1280, 720)
+    assert sess.calls[0] == dom.OPEN_VIDEO_PREVIEW
+    assert dom.VIEWER_VIDEO in sess.calls
+    assert dom.CLOSE_FULLRES_VIEWER in sess.calls
+
+
+async def test_download_accepts_video_src_with_zero_dimensions_after_wait(driver, fast):
+    sess = _VideoViewerSession(viewer_video={"src": "blob:mp4-stream", "w": 0, "h": 0})
+    tab = _Tab("a0", "ctx", "t", sess)  # type: ignore[arg-type]
+    res = await driver._download(tab, dict(VIDEO_CARD), "video")
+    assert res.mime == "video/mp4"
+    assert res.width is None
+
+
+async def test_download_rejects_missing_viewer_video_and_poster_mime(driver, fast):
+    missing = _Tab("a0", "ctx", "t", _VideoViewerSession(viewer_video=None))  # type: ignore[arg-type]
+    with pytest.raises(UpstreamError, match="video player did not load"):
+        await driver._download(missing, dict(VIDEO_CARD), "video")
+
+    wrong_mime = _Tab(
+        "a0", "ctx", "t",
+        _VideoViewerSession(viewer_video={"src": "blob:mp4-stream", "w": 1280, "h": 720},
+                            mime="image/png"),  # type: ignore[arg-type]
+    )
+    with pytest.raises(UpstreamError, match="image preview"):
+        await driver._download(wrong_mime, dict(VIDEO_CARD), "video")
+
+
+async def test_disconnected_account_fails_fast_without_waiting_timeout(driver, fast):
+    class _DisconnectedSession(_FakeSession):
+        def __init__(self) -> None:
+            self.evals = 0
+            self.sent: list[str] = []
+
+        async def evaluate(self, expr, **_):
+            if expr == dom.SOFT_NEW_THREAD:
+                return False
+            if expr == dom.PAGE_STATE:
+                self.evals += 1
+                return {
+                    "ready": False,
+                    "hasInput": False,
+                    "path": "/thread/new",
+                    "head": "Muse is disconnected\nWe disconnected Muse to protect your information.",
+                }
+            return {}
+
+        async def send(self, method, params=None, **_):
+            self.sent.append(method)
+            return {}
+
+    tab = _Tab("a0", "ctx", "t", _DisconnectedSession())  # type: ignore[arg-type]
+    with pytest.raises(UpstreamAuthError, match="disconnected"):
+        await driver._new_thread(tab)
+    assert tab.session.evals == 1  # type: ignore[attr-defined]
+
+
+async def test_generate_marks_tab_stale_on_error(driver, fast, monkeypatch):
+    acc = Account(id="acc1", cookies={"hatch_sess": "1"})
+    tab = _Tab(acc.id, "ctx", "t", _FakeSession())  # type: ignore[arg-type]
+    driver._tabs[acc.id] = [tab]
+
+    async def fail_prepare(*_args, **_kwargs):
+        raise UpstreamAuthError("disconnected")
+
+    monkeypatch.setattr(driver, "_prepare", fail_prepare)
+    with pytest.raises(UpstreamAuthError):
+        await driver.generate_video(acc, VideoRequest(prompt="wave", model="muse-video"))
+    assert tab.closed

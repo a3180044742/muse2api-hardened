@@ -22,6 +22,8 @@ APPROVAL_CARD = '[data-testid="hatch-inline-approval-card"]'
 FILE_INPUT = 'input[type="file"]'
 
 LOGIN_HINTS = ("log in", "sign in", "create an account", "use another account")
+DISCONNECTED_HINTS = ("muse is disconnected", "we disconnected muse",
+                      "submit a feedback ticket to reconnect")
 QUOTA_HINTS = ("out of credits", "usage limit", "limit reached", "token limit")
 STALL_HINTS = ("Still sending", "Connecting...")
 
@@ -82,11 +84,15 @@ CHAT_STATE = f"""(() => {{
   const last = bubbles.length ? (bubbles[bubbles.length - 1].innerText || '').trim() : '';
   const lastHtml = bubbles.length ? (bubbles[bubbles.length - 1].innerHTML || '') : '';
   const atts = [...document.querySelectorAll({q(ATTACHMENT)})].map(a => {{
+    const tid = a.getAttribute('data-testid') || '';
     const v = a.querySelector('video'), i = a.querySelector('img');
     const m = v || i;
+    const videoCard = !v && tid.includes('video')
+      && !!a.querySelector('[data-hatch-video-wrapper]');
     return {{
-      tid: a.getAttribute('data-testid') || '',
-      kind: v ? 'video' : (i ? 'image' : 'unknown'),
+      tid,
+      kind: v ? 'video' : (videoCard ? 'video' : (i ? 'image' : 'unknown')),
+      preview_only: videoCard,
       src: m ? (m.currentSrc || m.src || '') : '',
       w: m ? (m.videoWidth || m.naturalWidth || 0) : 0,
       h: m ? (m.videoHeight || m.naturalHeight || 0) : 0,
@@ -222,6 +228,33 @@ VIEWER_FULLRES_IMG = """(() => {
   return best;
 })()"""
 
+# Generated videos inside the chat bubble now show a poster <img> behind a click-to-open
+# wrapper (data-hatch-video-wrapper="true"); the actual <video> element mounts inside
+# the lightbox dialog when clicked.
+OPEN_VIDEO_PREVIEW = """(() => {
+  const btns = [...document.querySelectorAll(
+    '[data-testid="hatch-chat-attachment-presentation-video"] [data-hatch-video-wrapper],' +
+    '[data-testid="hatch-chat-attachment-presentation-video"] [role="button"],' +
+    'div[aria-label^="Open animated video"],button[aria-label^="Open animated video"]'
+  )];
+  const b = btns[btns.length - 1];
+  if (!b) return 'missing';
+  b.click();
+  return 'clicked';
+})()"""
+
+VIEWER_VIDEO = """(() => {
+  const dlg = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
+    .find(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
+  if (!dlg) return null;
+  const v = dlg.querySelector('video');
+  if (!v) return null;
+  const s = v.querySelector('source');
+  const src = v.currentSrc || v.src || (s ? s.src : '') || '';
+  if (!src) return null;
+  return {src, w: v.videoWidth || 0, h: v.videoHeight || 0};
+})()"""
+
 CLOSE_FULLRES_VIEWER = """(() => {
   const dlg = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
     .find(e => e.getClientRects().length > 0);
@@ -229,7 +262,8 @@ CLOSE_FULLRES_VIEWER = """(() => {
   const c = [...dlg.querySelectorAll('button,[role=button]')]
     .find(b => /^(close|关闭|關閉)$/i.test((b.getAttribute('aria-label') || '').trim()));
   if (c) { c.click(); return 'closed'; }
-  return 'no-close';
+  dlg.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}));
+  return 'escape';
 })()"""
 
 

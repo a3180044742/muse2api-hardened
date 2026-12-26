@@ -129,7 +129,7 @@ class Settings(BaseSettings):
     )
     image_timeout: float = 240.0
     video_timeout: float = 600.0
-    audio_timeout: float = 180.0
+    audio_timeout: float = 240.0
     image_fullres: bool = Field(
         default=True,
         description="Open the lightbox viewer after an image generation and fetch the original "
@@ -145,6 +145,11 @@ class Settings(BaseSettings):
         default=60.0,
         description="Seconds to wait for the video player inside the lightbox viewer to "
         "load its media stream before giving up.",
+    )
+    audio_player_wait: float = Field(
+        default=60.0,
+        description="Seconds to wait for an audio attachment player to load its media "
+        "stream before giving up.",
     )
 
     # --- account pool ---

@@ -95,7 +95,7 @@ CHAT_STATE = f"""(() => {{
     const videoCard = !v && tid.includes('video')
       && !!a.querySelector('[data-hatch-video-wrapper]');
     const audioCard = !v && !i && !aud && tid.includes('audio')
-      && !!a.querySelector('button[aria-label="Play"],button[aria-label*="Play" i]');
+      && !!a.querySelector('button[aria-label="Play"],button[aria-label*="Play" i],button[aria-label*="播放"]');
     const audSrc = aud ? (aud.currentSrc || aud.src || '') : (audioCard ? 'pending-audio-play' : '');
     return {{
       tid,
@@ -280,10 +280,12 @@ CLOSE_FULLRES_VIEWER = """(() => {
 OPEN_AUDIO_PREVIEW = """(() => {
   const btns = [...document.querySelectorAll(
     '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label="Play"],' +
-    '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label*="Play" i]'
+    '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label*="Play" i],' +
+    '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label*="播放"]'
   )];
   const b = btns[btns.length - 1];
   if (!b) return 'missing';
+  b.scrollIntoView({block: 'nearest'});
   b.click();
   return 'clicked';
 })()"""

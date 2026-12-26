@@ -1495,17 +1495,27 @@ class BrowserDriver(MuseDriver):
         finally:
             await self._checkin(tab)
 
+    _AUDIO_PLAY_RETRY_INTERVAL = 4.0
+
     async def _extract_audio_attachment(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
         """Click the audio card's Play button and capture the mounted audio URL."""
         try:
-            if await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10) != "clicked":
-                return None
-            deadline = time.monotonic() + self.settings.image_fullres_wait
+            existing = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=10)
+            if isinstance(existing, dict) and existing.get("src"):
+                return {**att, "preview_only": False, "src": existing["src"]}
+            opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10)
+            now = time.monotonic()
+            deadline = now + self.settings.audio_player_wait
+            next_retry = now + self._AUDIO_PLAY_RETRY_INTERVAL
             while time.monotonic() < deadline:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(self._FULLRES_POLL)
                 found = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=10)
                 if isinstance(found, dict) and found.get("src"):
                     return {**att, "preview_only": False, "src": found["src"]}
+                cur = time.monotonic()
+                if opened != "clicked" or cur >= next_retry:
+                    opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10)
+                    next_retry = cur + self._AUDIO_PLAY_RETRY_INTERVAL
         except CDPError as exc:
             log.warning("audio attachment extraction skipped: %s", exc)
         return None

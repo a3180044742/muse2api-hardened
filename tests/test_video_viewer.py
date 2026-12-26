@@ -30,6 +30,7 @@ def driver(tmp_path, monkeypatch) -> BrowserDriver:
         data_dir=tmp_path,
         account_max_concurrency=2,
         video_viewer_wait=0.05,
+        audio_player_wait=0.05,
     ))
     ids = itertools.count()
 
@@ -184,3 +185,70 @@ async def test_generate_marks_tab_stale_on_error(driver, fast, monkeypatch):
     with pytest.raises(UpstreamAuthError):
         await driver.generate_video(acc, VideoRequest(prompt="wave", model="muse-video"))
     assert tab.closed
+
+
+AUDIO_CARD = {
+    "tid": "hatch-chat-attachment-presentation-audio",
+    "kind": "audio",
+    "preview_only": True,
+    "src": "pending-audio-play",
+    "w": 0,
+    "h": 0,
+}
+
+
+async def test_download_audio_waits_for_slow_mounted_blob_and_fetches(driver, fast):
+    mp3_b64 = base64.b64encode(b"ID3\x03\x00testmp3").decode()
+
+    class _SlowAudioSession(_FakeSession):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        async def evaluate(self, expr, **_):
+            if expr == dom.OPEN_AUDIO_PREVIEW:
+                return "clicked"
+            if expr == dom.READ_AUDIO_SRC:
+                self.reads += 1
+                if self.reads >= 3:
+                    return {"src": "blob:https://muse.ai/slow-audio"}
+                return None
+            if expr.startswith("(async () => {") and "fetch(" in expr:
+                return {"ok": True, "mime": "audio/mpeg", "b64": mp3_b64}
+            return {}
+
+    tab = _Tab("a0", "ctx", "t", _SlowAudioSession())  # type: ignore[arg-type]
+    res = await driver._download(tab, dict(AUDIO_CARD), "audio")
+    assert res.mime == "audio/mpeg"
+    assert res.data.startswith(b"ID3")
+    assert tab.session.reads >= 3  # type: ignore[attr-defined]
+
+
+async def test_download_audio_rejects_missing_player_after_wait(driver, fast):
+    class _MissingAudioSession(_FakeSession):
+        async def evaluate(self, expr, **_):
+            if expr == dom.OPEN_AUDIO_PREVIEW:
+                return "clicked"
+            return None
+
+    tab = _Tab("a0", "ctx", "t", _MissingAudioSession())  # type: ignore[arg-type]
+    with pytest.raises(UpstreamError, match="audio player did not load"):
+        await driver._download(tab, dict(AUDIO_CARD), "audio")
+
+
+async def test_download_audio_uses_existing_src_when_play_button_missing(driver, fast):
+    mp3_b64 = base64.b64encode(b"ID3\x03\x00direct").decode()
+
+    class _DirectAudioSession(_FakeSession):
+        async def evaluate(self, expr, **_):
+            if expr == dom.OPEN_AUDIO_PREVIEW:
+                return "missing"
+            if expr == dom.READ_AUDIO_SRC:
+                return {"src": "blob:https://muse.ai/direct-audio"}
+            if expr.startswith("(async () => {") and "fetch(" in expr:
+                return {"ok": True, "mime": "audio/mpeg", "b64": mp3_b64}
+            return {}
+
+    tab = _Tab("a0", "ctx", "t", _DirectAudioSession())  # type: ignore[arg-type]
+    res = await driver._download(tab, dict(AUDIO_CARD), "audio")
+    assert res.mime == "audio/mpeg"
+    assert res.data.endswith(b"direct")

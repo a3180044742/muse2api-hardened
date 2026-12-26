@@ -1457,7 +1457,7 @@ class BrowserDriver(MuseDriver):
             tab,
             dom.OPEN_VIDEO_PREVIEW,
             dom.VIEWER_VIDEO,
-            self.settings.image_fullres_wait,
+            self.settings.video_viewer_wait,
             accept=lambda f: int(f.get("w") or 0) > 0,
             label="video viewer extraction",
             fallback_on_timeout=True,

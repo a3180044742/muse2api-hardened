@@ -87,7 +87,7 @@ class Settings(BaseSettings):
         "ever visits muse.ai.",
     )
     browser_profile_dir: Path | None = None
-    page_ready_timeout: float = 45.0
+    page_ready_timeout: float = 75.0
     warm_threads: int = Field(
         default=2,
         description="Pre-started muse.ai threads kept per account. A new thread takes muse.ai "
@@ -140,6 +140,11 @@ class Settings(BaseSettings):
         default=8.0,
         description="Seconds to wait for the original to load inside the viewer before "
         "falling back to the preview.",
+    )
+    video_viewer_wait: float = Field(
+        default=60.0,
+        description="Seconds to wait for the video player inside the lightbox viewer to "
+        "load its media stream before giving up.",
     )
 
     # --- account pool ---

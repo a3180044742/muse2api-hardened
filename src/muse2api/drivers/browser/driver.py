@@ -30,7 +30,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
 from ...accounts.model import Account
@@ -539,8 +539,25 @@ class BrowserDriver(MuseDriver):
     async def _href(self, tab: Tab) -> str:
         try:
             return (await tab.session.evaluate("location.href")) or ""
-        except CDPError:
+        except (CDPError, TimeoutError):
             return ""
+
+    async def _fail_browser_tab(
+        self,
+        tab: Tab,
+        exc: CDPError | TimeoutError,
+        *,
+        checkin: bool = False,
+    ) -> NoReturn:
+        """Close a failed tab and map CDP errors/timeouts to gateway-retriable errors."""
+        await self._close_tab(tab)
+        if checkin:
+            await self._checkin(tab)
+        if isinstance(exc, TimeoutError):
+            message = "browser call timed out"
+            raise UpstreamTimeout(message) from exc
+        message = f"browser error: {exc}"
+        raise UpstreamError(message) from exc
 
     def _same_thread(self, href: str, tab: Tab) -> bool:
         """``href`` is a real conversation page, matching the tab's saved thread."""
@@ -571,7 +588,7 @@ class BrowserDriver(MuseDriver):
                 self._raise_if_disconnected(page.get("head") or "")
                 return False
             state = await self._state(tab)
-        except CDPError:
+        except (CDPError, TimeoutError):
             return False
         if "Connecting..." in (page.get("head") or ""):
             return False
@@ -746,7 +763,7 @@ class BrowserDriver(MuseDriver):
             present = await tab.session.evaluate(
                 f"!!(document.body && document.body.innerText.includes({dom.q(last_user[:80])}))",
             )
-        except CDPError:
+        except (CDPError, TimeoutError):
             return False
         return bool(present) and not self._chat_blocked(state)
 
@@ -870,11 +887,8 @@ class BrowserDriver(MuseDriver):
                           f"prompt_len={len(prompt)} prompt>>>{prompt}<<<")
             await self._attach(tab, images)
             await self._send(tab, prompt)
-        except CDPError as exc:
-            await self._close_tab(tab)
-            await self._checkin(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+        except (CDPError, TimeoutError) as exc:
+            await self._fail_browser_tab(tab, exc, checkin=True)
         except BaseException:
             self._forget(tab)
             tab.stale = True
@@ -1040,10 +1054,8 @@ class BrowserDriver(MuseDriver):
                         yield "\n\n"
                         need_sep = False
                     yield tail
-        except CDPError as exc:
-            await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+        except (CDPError, TimeoutError) as exc:
+            await self._fail_browser_tab(tab, exc)
         finally:
             await self._finish_stream(tab, account, req, finished=finished)
 
@@ -1057,10 +1069,8 @@ class BrowserDriver(MuseDriver):
             async for _b_idx, text in self._poll_reply_bubbles(tab, base, req):
                 final = text
             finished = not (req.cancel and req.cancel.is_set())
-        except CDPError as exc:
-            await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+        except (CDPError, TimeoutError) as exc:
+            await self._fail_browser_tab(tab, exc)
         else:
             return final
         finally:
@@ -1420,7 +1430,7 @@ class BrowserDriver(MuseDriver):
                     if fallback_on_timeout:
                         fallback = found
             return fallback
-        except CDPError as exc:
+        except (CDPError, TimeoutError) as exc:
             log.warning("%s skipped: %s", label, exc)
             return None
         finally:
@@ -1485,10 +1495,8 @@ class BrowserDriver(MuseDriver):
                 tab, base, kind, timeout, on_progress=on_progress, cancel=cancel,
             )
             return await self._download(tab, att, kind)
-        except CDPError as exc:
-            await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+        except (CDPError, TimeoutError) as exc:
+            await self._fail_browser_tab(tab, exc)
         except Exception:
             tab.stale = True
             raise
@@ -1516,7 +1524,7 @@ class BrowserDriver(MuseDriver):
                 if opened != "clicked" or cur >= next_retry:
                     opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10)
                     next_retry = cur + self._AUDIO_PLAY_RETRY_INTERVAL
-        except CDPError as exc:
+        except (CDPError, TimeoutError) as exc:
             log.warning("audio attachment extraction skipped: %s", exc)
         return None
 
@@ -1842,10 +1850,8 @@ class BrowserDriver(MuseDriver):
             tab = await self._checkout_idle(account)
             try:
                 parsed = await self._read_quota(tab)
-            except CDPError as exc:
-                await self._close_tab(tab)
-                message = f"browser error: {exc}"
-                raise UpstreamError(message) from exc
+            except (CDPError, TimeoutError) as exc:
+                await self._fail_browser_tab(tab, exc)
             finally:
                 await self._checkin(tab)
             snapshot = {**parsed, "source": "browser", "fetched_at": time.time()}

@@ -10,10 +10,10 @@ import pytest
 
 from muse2api.accounts import Account
 from muse2api.config import Settings
-from muse2api.drivers.base import VideoRequest
+from muse2api.drivers.base import ChatRequest, VideoRequest
 from muse2api.drivers.browser import dom
 from muse2api.drivers.browser.driver import BrowserDriver, _Tab
-from muse2api.errors import UpstreamAuthError, UpstreamError
+from muse2api.errors import UpstreamAuthError, UpstreamError, UpstreamTimeout
 
 
 class _FakeSession:
@@ -252,3 +252,28 @@ async def test_download_audio_uses_existing_src_when_play_button_missing(driver,
     res = await driver._download(tab, dict(AUDIO_CARD), "audio")
     assert res.mime == "audio/mpeg"
     assert res.data.endswith(b"direct")
+
+
+async def test_cdp_timeout_maps_to_upstream_timeout_and_closes_tab(driver, fast, monkeypatch):
+    acc = Account(id="acc_to", cookies={"hatch_sess": "1"})
+    tab = _Tab(acc.id, "ctx", "t", _FakeSession())  # type: ignore[arg-type]
+    driver._tabs[acc.id] = [tab]
+
+    async def timeout_prepare(*_args, **_kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(driver, "_prepare", timeout_prepare)
+    with pytest.raises(UpstreamTimeout, match="browser call timed out"):
+        await driver.generate_video(acc, VideoRequest(prompt="wave", model="muse-video-2"))
+    assert tab.closed
+
+    tab2 = _Tab(acc.id, "ctx", "t2", _FakeSession())  # type: ignore[arg-type]
+    driver._tabs[acc.id] = [tab2]
+
+    async def timeout_new_thread(*_args, **_kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(driver, "_new_thread", timeout_new_thread)
+    with pytest.raises(UpstreamTimeout, match="browser call timed out"):
+        await driver.chat_complete(acc, ChatRequest(prompt="hi", model="muse-spark-1.3"))
+    assert tab2.closed

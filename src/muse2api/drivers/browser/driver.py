@@ -1415,15 +1415,18 @@ class BrowserDriver(MuseDriver):
         fallback_on_timeout: bool = False,
     ) -> dict[str, Any] | None:
         """Open the lightbox viewer, poll until ``accept`` matches, and always close it."""
+        eval_timeout = max(20.0, min(wait, 30.0))
         try:
-            opened = await tab.session.evaluate(open_script, timeout=10)
+            opened = await tab.session.evaluate(open_script, timeout=eval_timeout)
             if opened != "clicked":
                 return None
             deadline = time.monotonic() + wait
             fallback: dict[str, Any] | None = None
             while time.monotonic() < deadline:
                 await asyncio.sleep(self._FULLRES_POLL)
-                found = await tab.session.evaluate(read_script, timeout=10)
+                found: Any = None
+                with contextlib.suppress(TimeoutError):
+                    found = await tab.session.evaluate(read_script, timeout=eval_timeout)
                 if isinstance(found, dict) and found.get("src"):
                     if accept(found):
                         return found
@@ -1434,8 +1437,8 @@ class BrowserDriver(MuseDriver):
             log.warning("%s skipped: %s", label, exc)
             return None
         finally:
-            with contextlib.suppress(CDPError):
-                await tab.session.evaluate(dom.CLOSE_FULLRES_VIEWER, timeout=10)
+            with contextlib.suppress(CDPError, TimeoutError):
+                await tab.session.evaluate(dom.CLOSE_FULLRES_VIEWER, timeout=15)
 
     async def _upgrade_to_fullres(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
         """Replace a preview attachment with the original shown in the lightbox viewer.
@@ -1507,22 +1510,30 @@ class BrowserDriver(MuseDriver):
 
     async def _extract_audio_attachment(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
         """Click the audio card's Play button and capture the mounted audio URL."""
+        eval_timeout = 20.0
         try:
-            existing = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=10)
+            existing: Any = None
+            with contextlib.suppress(TimeoutError):
+                existing = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=eval_timeout)
             if isinstance(existing, dict) and existing.get("src"):
                 return {**att, "preview_only": False, "src": existing["src"]}
-            opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10)
+            opened: Any = "missing"
+            with contextlib.suppress(TimeoutError):
+                opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=eval_timeout)
             now = time.monotonic()
             deadline = now + self.settings.audio_player_wait
             next_retry = now + self._AUDIO_PLAY_RETRY_INTERVAL
             while time.monotonic() < deadline:
                 await asyncio.sleep(self._FULLRES_POLL)
-                found = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=10)
+                found: Any = None
+                with contextlib.suppress(TimeoutError):
+                    found = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=eval_timeout)
                 if isinstance(found, dict) and found.get("src"):
                     return {**att, "preview_only": False, "src": found["src"]}
                 cur = time.monotonic()
                 if opened != "clicked" or cur >= next_retry:
-                    opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10)
+                    with contextlib.suppress(TimeoutError):
+                        opened = await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=eval_timeout)
                     next_retry = cur + self._AUDIO_PLAY_RETRY_INTERVAL
         except (CDPError, TimeoutError) as exc:
             log.warning("audio attachment extraction skipped: %s", exc)

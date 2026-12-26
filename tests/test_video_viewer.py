@@ -277,3 +277,29 @@ async def test_cdp_timeout_maps_to_upstream_timeout_and_closes_tab(driver, fast,
     with pytest.raises(UpstreamTimeout, match="browser call timed out"):
         await driver.chat_complete(acc, ChatRequest(prompt="hi", model="muse-spark-1.3"))
     assert tab2.closed
+
+
+async def test_viewer_tolerates_transient_evaluate_timeout(driver, fast):
+    class _FlakyViewerSession(_FakeSession):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        async def evaluate(self, expr, **_):
+            if expr == dom.OPEN_VIDEO_PREVIEW:
+                return "clicked"
+            if expr == dom.VIEWER_VIDEO:
+                self.reads += 1
+                if self.reads == 1:
+                    raise TimeoutError()
+                return {"src": "blob:mp4-stream", "w": 1280, "h": 720}
+            if expr == dom.CLOSE_FULLRES_VIEWER:
+                return "closed"
+            if expr.startswith("(async () => {") and "fetch(" in expr:
+                return {"ok": True, "mime": "video/mp4", "b64": MP4_B64}
+            return {}
+
+    tab = _Tab("a0", "ctx", "t", _FlakyViewerSession())  # type: ignore[arg-type]
+    res = await driver._download(tab, dict(VIDEO_CARD), "video")
+    assert res.mime == "video/mp4"
+    assert (res.width, res.height) == (1280, 720)
+    assert tab.session.reads >= 2  # type: ignore[attr-defined]

@@ -4,6 +4,9 @@ import hmac
 
 from fastapi import Request
 
+from ..core.media import decode_audio_b64, load_image_ref
+from ..core.prompt import FlatPrompt
+from ..drivers.base import InputImage
 from ..errors import Unauthorized
 from ..services.container import Services
 
@@ -68,3 +71,16 @@ def require_admin_key(request: Request) -> None:
 def public_base(request: Request) -> str:
     base = get_services(request).settings.public_base
     return base.rstrip("/") if base else str(request.base_url).rstrip("/")
+
+
+async def load_chat_files(flat: FlatPrompt) -> list[InputImage]:
+    """Load images, inline audio parts, and overflow text attachments for upstream chat."""
+    files = [InputImage(*(await load_image_ref(ref))) for ref in flat.images]
+    for idx, (fmt, data_b64) in enumerate(flat.audios):
+        data, mime, ext = decode_audio_b64(data_b64, fmt)
+        files.append(InputImage(data=data, mime=mime, filename=f"audio_{idx}{ext}"))
+    files.extend(
+        InputImage(data=att.text.encode("utf-8"), mime="text/plain", filename=att.filename)
+        for att in flat.attachments
+    )
+    return files

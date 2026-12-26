@@ -7,7 +7,7 @@ from typing import Literal
 
 from ..errors import InvalidRequest
 
-ModelKind = Literal["chat", "image", "video"]
+ModelKind = Literal["chat", "image", "video", "tts", "stt"]
 
 CHAT_CONTEXT_WINDOW_INLINE = 150_000
 CHAT_CONTEXT_WINDOW_OVERFLOW = 1_000_000
@@ -33,6 +33,9 @@ MODELS: dict[str, ModelSpec] = {
         ModelSpec("muse-chat", "chat", "Default muse.ai assistant"),
         ModelSpec("muse-image", "image", "Text-to-image / image editing"),
         ModelSpec("muse-video", "video", "Text-to-video / first-frame image-to-video"),
+        ModelSpec("muse-video-2", "video", "Muse Video 2 (10s 720p native audio & lip-sync)"),
+        ModelSpec("muse-tts", "tts", "Spoken Audio text-to-speech synthesis"),
+        ModelSpec("muse-transcribe", "stt", "Audio speech-to-text transcription and translation"),
     )
 }
 
@@ -48,16 +51,36 @@ ALIASES: dict[str, str] = {
     "gpt-5": "muse-chat",
     "claude": "muse-chat",
     "claude-sonnet-4": "muse-chat",
+    "claude-sonnet-4-5": "muse-chat",
+    "claude-opus-4": "muse-chat",
+    "claude-opus-4-1": "muse-chat",
+    "claude-haiku-4-5": "muse-chat",
+    "claude-3-5-sonnet": "muse-chat",
+    "claude-3-5-sonnet-latest": "muse-chat",
+    "claude-3-7-sonnet": "muse-chat",
     "deepseek-chat": "muse-chat",
     "dall-e-3": "muse-image",
     "gpt-image-1": "muse-image",
     "sora": "muse-video",
+    "muse-video-2.0": "muse-video-2",
+    "sora-2": "muse-video-2",
+    "sora-2-pro": "muse-video-2",
+    "tts-1": "muse-tts",
+    "tts-1-hd": "muse-tts",
+    "gpt-4o-mini-tts": "muse-tts",
+    "muse-voice": "muse-tts",
+    "whisper-1": "muse-transcribe",
+    "gpt-4o-transcribe": "muse-transcribe",
+    "gpt-4o-mini-transcribe": "muse-transcribe",
+    "muse-stt": "muse-transcribe",
 }
 
 DEFAULT_BY_KIND: dict[ModelKind, str] = {
     "chat": "muse-spark-1.3",
     "image": "muse-image",
     "video": "muse-video",
+    "tts": "muse-tts",
+    "stt": "muse-transcribe",
 }
 
 

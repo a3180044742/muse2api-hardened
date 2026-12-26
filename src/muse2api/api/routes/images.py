@@ -155,6 +155,20 @@ async def edit_images(request: Request, svc: Annotated[Services, Depends(get_ser
     return await _generate(body, refs, request, svc)
 
 
+@router.post("/v1/images/variations")
+async def image_variations(request: Request, svc: Annotated[Services, Depends(get_services)]) -> dict[str, Any]:
+    """OpenAI-style multipart variations: ``image`` file(s) with an optional prompt."""
+    form = await request.form()
+    files, fields = _parse_edit_form(form)
+    fields.setdefault("prompt", "Create a variation that preserves the subject, style, and composition of the reference image.")
+    try:
+        body = ImageGenerationRequest(**cast(Any, fields))
+    except ValidationError as exc:
+        raise InvalidRequest(exc.errors()[0].get("msg", "invalid request")) from exc
+    refs = await _reference_images(files)
+    return await _generate(body, refs, request, svc)
+
+
 @router.get("/v1/images/generations/{task_id}")
 async def get_image_task(task_id: str, request: Request,
                          svc: Annotated[Services, Depends(get_services)]) -> dict[str, Any]:

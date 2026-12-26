@@ -129,6 +129,7 @@ class Settings(BaseSettings):
     )
     image_timeout: float = 240.0
     video_timeout: float = 600.0
+    audio_timeout: float = 180.0
     image_fullres: bool = Field(
         default=True,
         description="Open the lightbox viewer after an image generation and fetch the original "

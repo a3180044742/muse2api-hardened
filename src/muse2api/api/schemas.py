@@ -55,10 +55,42 @@ class VideoCreateRequest(_Lenient):
     prompt: str = Field(min_length=1)
     model: str | None = None
     size: str | None = None
+    aspect_ratio: str | None = None
     duration: int | None = Field(default=None, ge=1, le=60)
     seconds: int | None = Field(default=None, ge=1, le=60)
+    audio: bool | None = None
     image: str | None = Field(default=None, description="First frame as data URL or http(s) URL")
     input_reference: str | None = None
+
+
+class AudioSpeechRequest(_Lenient):
+    model: str = "tts-1"
+    input: str = Field(min_length=1)
+    voice: str = "alloy"
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    language: str | None = None
+    instructions: str | None = None
+
+
+class AnthropicMessageRequest(_Lenient):
+    model: str | None = None
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    system: str | list[dict[str, Any]] | None = None
+    max_tokens: int = Field(default=4096, ge=1)
+    stream: bool = False
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stop_sequences: list[str] | None = None
+
+
+class AnthropicCountTokensRequest(_Lenient):
+    model: str | None = None
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    system: str | list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
 
 
 class AccountCreate(BaseModel):

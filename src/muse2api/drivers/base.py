@@ -63,6 +63,7 @@ class VideoRequest:
     model: str
     size: str | None = None
     duration: int | None = None
+    audio: bool | None = None
     first_frame: InputImage | None = None
     timeout: float = 600.0
     on_progress: ProgressCallback | None = None
@@ -70,10 +71,41 @@ class VideoRequest:
 
 
 @dataclass
+class SpeechRequest:
+    input: str
+    model: str = "muse-tts"
+    voice: str = "alloy"
+    response_format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
+    speed: float = 1.0
+    language: str | None = None
+    instructions: str | None = None
+    timeout: float = 180.0
+
+
+@dataclass
+class TranscriptionRequest:
+    file: InputImage
+    model: str = "muse-transcribe"
+    language: str | None = None
+    prompt: str | None = None
+    translate: bool = False
+    response_format: Literal["json", "text", "verbose_json", "srt", "vtt"] = "json"
+    timeout: float = 180.0
+
+
+@dataclass
+class TranscriptionResult:
+    text: str
+    language: str | None = None
+    duration: float | None = None
+    segments: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+
+
+@dataclass
 class MediaResult:
     data: bytes
     mime: str
-    kind: Literal["image", "video"]
+    kind: Literal["image", "video", "audio"]
     width: int | None = None
     height: int | None = None
     revised_prompt: str | None = None
@@ -94,6 +126,8 @@ class DriverCapabilities:
     image: bool = False
     image_edit: bool = False
     video: bool = False
+    audio_speech: bool = False
+    audio_transcription: bool = False
     renew_session: bool = False
     quota: bool = False
 
@@ -142,6 +176,12 @@ class MuseDriver(ABC):
 
     async def generate_video(self, account: Account, req: VideoRequest) -> MediaResult:  # noqa: ARG002
         self._unsupported("video generation")
+
+    async def generate_speech(self, account: Account, req: SpeechRequest) -> MediaResult:  # noqa: ARG002
+        self._unsupported("speech generation")
+
+    async def transcribe_audio(self, account: Account, req: TranscriptionRequest) -> TranscriptionResult:  # noqa: ARG002
+        self._unsupported("audio transcription")
 
     async def renew_session(self, account: Account) -> SessionInfo:  # noqa: ARG002
         self._unsupported("session renewal")

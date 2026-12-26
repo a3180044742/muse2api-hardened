@@ -23,14 +23,13 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from ...core.media import load_image_ref
 from ...core.models import resolve_model
 from ...core.prompt import flatten_messages, message_turns
-from ...drivers.base import ChatRequest, InputImage
+from ...drivers.base import ChatRequest
 from ...errors import FeatureNotImplemented, InvalidRequest, Muse2APIError, NotFound, UpstreamError
 from ...services.container import Services
 from ...services.responses_state import ResponseSnapshot, ResponsesState
-from ..deps import conversation_key, get_services, require_api_key
+from ..deps import conversation_key, get_services, load_chat_files, require_api_key
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["responses"], dependencies=[Depends(require_api_key)])
@@ -462,14 +461,10 @@ async def create_response(body: ResponseRequest, request: Request,
         overflow_threshold_chars=svc.settings.overflow_threshold_chars,
         overflow_keep_recent_chars=svc.settings.overflow_keep_recent_chars,
     )
-    if not flat.text and not flat.images and not flat.attachments:
+    if not flat.text and not flat.images and not flat.attachments and not flat.audios:
         raise InvalidRequest("input contains no text or images")
 
-    images = [InputImage(*(await load_image_ref(ref))) for ref in flat.images]
-    images.extend(
-        InputImage(data=att.text.encode("utf-8"), mime="text/plain", filename=att.filename)
-        for att in flat.attachments
-    )
+    images = await load_chat_files(flat)
     reserved_call_ids: set[str] = set()
     if previous is not None and consumed_call_ids:
         if not svc.responses.reserve_calls(owner_id, previous.response_id, consumed_call_ids):
@@ -484,7 +479,7 @@ async def create_response(body: ResponseRequest, request: Request,
         timeout=svc.settings.chat_timeout,
         first_token_timeout=svc.settings.first_token_timeout,
         conversation_hint=(
-            None if (tools_enabled and tools) or previous is not None or flat.attachments
+            None if (tools_enabled and tools) or previous is not None or flat.attachments or flat.audios
             else conversation_key(request, body.user)
         ),
         turns=message_turns(messages),

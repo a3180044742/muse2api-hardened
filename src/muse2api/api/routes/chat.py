@@ -12,14 +12,13 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from ...core.media import load_image_ref
 from ...core.models import resolve_model
 from ...core.prompt import FlatPrompt, flatten_messages, message_turns
 from ...core.tools import extract_tool_calls
-from ...drivers.base import ChatRequest, InputImage
+from ...drivers.base import ChatRequest
 from ...errors import InvalidRequest, Muse2APIError
 from ...services.container import Services
-from ..deps import conversation_key, get_services, require_api_key
+from ..deps import conversation_key, get_services, load_chat_files, require_api_key
 from ..schemas import ChatCompletionRequest
 
 log = logging.getLogger(__name__)
@@ -48,22 +47,21 @@ async def _build_chat_request(request: Request, body: ChatCompletionRequest,
                               tools: list[dict[str, Any]] | None,
                               ) -> tuple[ChatRequest, asyncio.Event]:
     """Assemble the upstream ChatRequest from the flattened message payload."""
-    images = [InputImage(*(await load_image_ref(ref))) for ref in flat.images]
-    images.extend(
-        InputImage(data=att.text.encode("utf-8"), mime="text/plain", filename=att.filename)
-        for att in flat.attachments
-    )
+    files = await load_chat_files(flat)
     cancel = asyncio.Event()
     req = ChatRequest(
         prompt=flat.text,
         model=resolve_model(body.model, "chat").id,
-        images=images,
+        images=files,
         timeout=svc.settings.chat_timeout,
         first_token_timeout=svc.settings.first_token_timeout,
         # Requests with tools or overflow attachments are never continued on an
         # existing thread: a follow-up sends only the new user text, which would
         # drop agent-step framing, tool outputs, or attached history context.
-        conversation_hint=None if (tools or flat.attachments) else conversation_key(request, body.user),
+        conversation_hint=(
+            None if (tools or flat.attachments or flat.audios)
+            else conversation_key(request, body.user)
+        ),
         turns=message_turns([m.model_dump() for m in body.messages]),
         cancel=cancel,
     )
@@ -264,7 +262,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request,
         overflow_threshold_chars=svc.settings.overflow_threshold_chars,
         overflow_keep_recent_chars=svc.settings.overflow_keep_recent_chars,
     )
-    if not flat.text and not flat.images and not flat.attachments:
+    if not flat.text and not flat.images and not flat.attachments and not flat.audios:
         message = "messages contain no text or images"
         raise InvalidRequest(message)
 

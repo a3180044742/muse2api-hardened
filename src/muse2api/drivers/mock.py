@@ -20,6 +20,9 @@ from .base import (
     MediaResult,
     MuseDriver,
     SessionInfo,
+    SpeechRequest,
+    TranscriptionRequest,
+    TranscriptionResult,
     VideoRequest,
 )
 
@@ -40,12 +43,32 @@ def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
     )
 
 
+def _mock_wav_pcm(duration_s: float = 0.05, sample_rate: int = 16000) -> tuple[bytes, bytes]:
+    """Build deterministic silent PCM16 frames and a matching RIFF/WAVE container."""
+    pcm = b"\x00\x00" * int(sample_rate * duration_s)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + len(pcm), b"WAVE",
+        b"fmt ", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16,
+        b"data", len(pcm),
+    )
+    return header + pcm, pcm
+
+
+_SPEECH_MOCK_STUBS: dict[str, tuple[str, bytes]] = {
+    "mp3": ("audio/mpeg", b"ID3\x03\x00\x00\x00\x00\x00\x00mockmp3"),
+    "opus": ("audio/opus", b"OggS\x00\x02mockopus"),
+    "aac": ("audio/aac", b"\xff\xf1\x50\x80mockaac"),
+    "flac": ("audio/flac", b"fLaCmockflac"),
+}
+
+
 class MockDriver(MuseDriver):
     name = "mock"
     requires_account = False
     capabilities = DriverCapabilities(
-        chat=True, chat_images=True, image=True, image_edit=True, video=True, renew_session=True,
-        quota=True,
+        chat=True, chat_images=True, image=True, image_edit=True, video=True,
+        audio_speech=True, audio_transcription=True, renew_session=True, quota=True,
     )
 
     def __init__(self, delay: float = 0.01) -> None:
@@ -87,6 +110,36 @@ class MockDriver(MuseDriver):
                 req.on_progress(p)
         # Not a playable video; placeholder bytes with the right mime for plumbing tests.
         return MediaResult(data=b"\x00\x00\x00\x18ftypmp42mock", mime="video/mp4", kind="video")
+
+    async def generate_speech(self, account: Account, req: SpeechRequest) -> MediaResult:  # noqa: ARG002
+        await asyncio.sleep(self.delay)
+        fmt = req.response_format
+        if fmt in ("wav", "pcm"):
+            wav_bytes, pcm_bytes = _mock_wav_pcm()
+            return MediaResult(
+                data=pcm_bytes if fmt == "pcm" else wav_bytes,
+                mime="audio/pcm" if fmt == "pcm" else "audio/wav",
+                kind="audio",
+            )
+        mime, stub = _SPEECH_MOCK_STUBS[fmt]
+        return MediaResult(data=stub, mime=mime, kind="audio")
+
+    async def transcribe_audio(self, account: Account, req: TranscriptionRequest) -> TranscriptionResult:  # noqa: ARG002
+        await asyncio.sleep(self.delay)
+        label = req.file.filename or "audio"
+        text = (
+            f"[mock translation of {label}]" if req.translate
+            else f"[mock transcription of {label}]"
+        )
+        lang = "en" if req.translate else (req.language or "en")
+        return TranscriptionResult(
+            text=text,
+            language=lang,
+            duration=1.5,
+            segments=[{"id": 0, "seek": 0, "start": 0.0, "end": 1.5, "text": text,
+                       "tokens": [], "temperature": 0.0, "avg_logprob": -0.1,
+                       "compression_ratio": 1.0, "no_speech_prob": 0.0}],
+        )
 
     async def renew_session(self, account: Account) -> SessionInfo:  # noqa: ARG002
         return SessionInfo(ok=True, meta={"driver": "mock"})

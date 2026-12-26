@@ -16,10 +16,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
+import json
 import logging
 import os
+import re
+import shlex
 import subprocess
 import time
+import uuid
+import wave
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +54,9 @@ from ..base import (
     MuseDriver,
     ProgressCallback,
     SessionInfo,
+    SpeechRequest,
+    TranscriptionRequest,
+    TranscriptionResult,
     VideoRequest,
 )
 from . import dom, html_markdown
@@ -197,8 +206,8 @@ def _git_commit() -> str:
 class BrowserDriver(MuseDriver):
     name = "browser"
     capabilities = DriverCapabilities(
-        chat=True, chat_images=True, image=True, image_edit=True, video=True, renew_session=True,
-        quota=True,
+        chat=True, chat_images=True, image=True, image_edit=True, video=True,
+        audio_speech=True, audio_transcription=True, renew_session=True, quota=True,
     )
 
     def __init__(self, settings: Settings) -> None:
@@ -595,9 +604,13 @@ class BrowserDriver(MuseDriver):
             raise UpstreamAuthError(message)
 
     @staticmethod
-    def _raise_if_login(text: str) -> None:
+    def _raise_if_login(text: str, host: str = "") -> None:
+        h = (host or "").lower()
+        if h in ("auth.meta.com", "auth.muse.ai") or h.endswith((".auth.meta.com", ".auth.muse.ai")):
+            message = "muse.ai redirected to login; cookies are no longer valid"
+            raise UpstreamAuthError(message)
         low = (text or "").lower()
-        if any(h in low for h in dom.LOGIN_HINTS):
+        if any(hint in low for hint in dom.LOGIN_HINTS):
             message = "muse.ai redirected to login; cookies are no longer valid"
             raise UpstreamAuthError(message)
 
@@ -620,12 +633,13 @@ class BrowserDriver(MuseDriver):
                 if state.get("ready") and state.get("path") == "/thread/new":
                     return
                 head = state.get("head") or ""
+                host = state.get("host") or ""
                 self._raise_if_disconnected(head)
                 if (time.monotonic() - started) >= self._BLOCKED_LOGIN_GRACE:
-                    self._raise_if_login(head)
+                    self._raise_if_login(head, host)
         head = state.get("head") or ""
         self._raise_if_disconnected(head)
-        self._raise_if_login(head)
+        self._raise_if_login(head, state.get("host") or "")
         message = "muse.ai page did not become ready"
         raise UpstreamTimeout(message)
 
@@ -1146,12 +1160,16 @@ class BrowserDriver(MuseDriver):
 
     # ------------------------------------------------------------ media
     @staticmethod
-    def _media_prompt(prompt: str, kind: str, size: str | None, duration: int | None = None) -> str:
+    @staticmethod
+    def _media_prompt(prompt: str, kind: str, size: str | None,
+                      duration: int | None = None, audio: bool | None = None) -> str:
         hints: list[str] = []
         if size:
             hints.append(f"aspect ratio {size}")
         if duration:
             hints.append(f"{duration} seconds long")
+        if kind == "video" and audio is not None:
+            hints.append("with native sound effects or spoken audio" if audio else "muted, no audio")
         verb = "Generate an image" if kind == "image" else "Generate a video"
         suffix = f" ({', '.join(hints)})" if hints else ""
         return f"{verb}{suffix}: {prompt}"
@@ -1160,7 +1178,7 @@ class BrowserDriver(MuseDriver):
     # before the media attachment's blob src is ready, so a reply that is "text
     # only" right now may still be finalising. Keep waiting this long for the
     # attachment to appear/load before treating the reply as a refusal.
-    _MEDIA_GRACE = MappingProxyType({"video": 90.0, "image": 8.0})
+    _MEDIA_GRACE = MappingProxyType({"video": 90.0, "image": 8.0, "audio": 30.0})
     # The timeout is soft while muse.ai is visibly still working (stop button
     # shown or attachment loading): giving up then threw away images that landed
     # a minute later, and the failover started the whole generation over.
@@ -1293,6 +1311,17 @@ class BrowserDriver(MuseDriver):
 
     _VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
     _IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")
+    _AUDIO_EXT = (".mp3", ".wav", ".ogg", ".opus", ".aac", ".flac", ".m4a")
+    _EXT_BY_KIND = MappingProxyType({
+        "video": _VIDEO_EXT,
+        "image": _IMAGE_EXT,
+        "audio": _AUDIO_EXT,
+    })
+    _DEFAULT_MIME_BY_KIND = MappingProxyType({
+        "video": "video/mp4",
+        "image": "image/png",
+        "audio": "audio/mpeg",
+    })
     _MEDIA_HOSTS = ("videodelivery.net", "cloudflarestream.com", "cloudflarestorage.com",
                     "amazonaws.com", "storage.googleapis.com", "blob.core.windows.net",
                     "musecdn", "cdn.muse", "muse-cdn")
@@ -1301,7 +1330,7 @@ class BrowserDriver(MuseDriver):
     @classmethod
     def _pick_media_url(cls, links: list[str], kind: str) -> str | None:
         """Best media URL from a reply bubble, or None if nothing looks like one."""
-        exts = cls._VIDEO_EXT if kind == "video" else cls._IMAGE_EXT
+        exts = cls._EXT_BY_KIND.get(kind, cls._IMAGE_EXT)
 
         def score(u: str) -> int:
             low = u.lower()
@@ -1335,6 +1364,12 @@ class BrowserDriver(MuseDriver):
                 message = "video player did not load inside viewer"
                 raise UpstreamError(message)
             att = viewer_att
+        elif kind == "audio" and att.get("preview_only"):
+            audio_att = await self._extract_audio_attachment(tab, att)
+            if audio_att is None:
+                message = "audio player did not load inside attachment"
+                raise UpstreamError(message)
+            att = audio_att
         res = await self._fetch_media(tab, att["src"])
         if not (res or {}).get("ok"):
             message = f"failed to download generated {kind}: {(res or {}).get('err')}"
@@ -1349,10 +1384,10 @@ class BrowserDriver(MuseDriver):
                                                          await_promise=True, timeout=300)
         return res or {}
 
-    @staticmethod
-    def _media_result(res: dict[str, Any], att: dict[str, Any], kind: str) -> MediaResult:
-        mime = res.get("mime") or ("video/mp4" if kind == "video" else "image/png")
-        media_kind = cast(Literal["image", "video"], kind)
+    @classmethod
+    def _media_result(cls, res: dict[str, Any], att: dict[str, Any], kind: str) -> MediaResult:
+        mime = res.get("mime") or cls._DEFAULT_MIME_BY_KIND.get(kind, "application/octet-stream")
+        media_kind = cast(Literal["image", "video", "audio"], kind)
         return MediaResult(data=base64.b64decode(res["b64"]), mime=mime, kind=media_kind,
                            width=att.get("w") or None, height=att.get("h") or None)
 
@@ -1460,6 +1495,178 @@ class BrowserDriver(MuseDriver):
         finally:
             await self._checkin(tab)
 
+    async def _extract_audio_attachment(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any] | None:
+        """Click the audio card's Play button and capture the mounted audio URL."""
+        try:
+            if await tab.session.evaluate(dom.OPEN_AUDIO_PREVIEW, timeout=10) != "clicked":
+                return None
+            deadline = time.monotonic() + self.settings.image_fullres_wait
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.25)
+                found = await tab.session.evaluate(dom.READ_AUDIO_SRC, timeout=10)
+                if isinstance(found, dict) and found.get("src"):
+                    return {**att, "preview_only": False, "src": found["src"]}
+        except CDPError as exc:
+            log.warning("audio attachment extraction skipped: %s", exc)
+        return None
+
+    _TTS_VOICE_MAP = MappingProxyType({
+        "alloy": "default",
+        "sage": "default",
+        "ballad": "avocado_v2:MAI_03",
+        "echo": "avocado_v2:MAI_03",
+        "onyx": "avocado_v2:MAI_03",
+        "ash": "avocado_v2:MAI_03",
+        "helio": "avocado_v2:MAI_03",
+        "fable": "avocado_v2:MAI_01",
+        "nova": "avocado_v2:MAI_01",
+        "shimmer": "avocado_v2:MAI_01",
+        "coral": "avocado_v2:MAI_01",
+        "verse": "avocado_v2:MAI_01",
+        "aria": "avocado_v2:MAI_01",
+    })
+    _TTS_FORMATS = MappingProxyType({
+        "mp3": ("mp3", "mp3", "audio/mpeg"),
+        "wav": ("wav", "wav", "audio/wav"),
+        "pcm": ("wav", "wav", "audio/pcm"),
+        "opus": ("wav", "ogg", "audio/opus"),
+        "aac": ("wav", "aac", "audio/aac"),
+        "flac": ("wav", "flac", "audio/flac"),
+    })
+    _FFMPEG_FLAGS = MappingProxyType({
+        "opus": "-c:a libopus",
+        "aac": "-c:a aac",
+        "flac": "-c:a flac",
+    })
+
+    @classmethod
+    def _resolve_tts_voice(cls, voice: str) -> str:
+        clean = " ".join(voice.strip().split())
+        if not clean:
+            return "default"
+        return cls._TTS_VOICE_MAP.get(clean.lower(), clean)
+
+    @staticmethod
+    def _wav_to_pcm(data: bytes) -> bytes:
+        try:
+            with wave.open(io.BytesIO(data), "rb") as w:
+                return w.readframes(w.getnframes())
+        except wave.Error as exc:
+            message = f"upstream did not return valid WAV audio for PCM extraction: {exc}"
+            raise UpstreamError(message) from exc
+
+    @classmethod
+    def _speech_prompt(cls, req: SpeechRequest) -> tuple[str, str]:
+        """Build the bash/tts prompt and target MIME for ``req``."""
+        voice = cls._resolve_tts_voice(req.voice)
+        speed = max(1, min(200, round(req.speed * 100)))
+        tts_fmt, file_ext, out_mime = cls._TTS_FORMATS.get(
+            req.response_format, ("mp3", "mp3", "audio/mpeg"),
+        )
+        stem = f"tts_{uuid.uuid4().hex[:10]}"
+        raw_path = f"~/workspace/{stem}_raw.{tts_fmt}"
+        final_path = f"~/workspace/{stem}.{file_ext}"
+        args = [
+            "/opt/hatch/bin/tts speak",
+            f"--voice {shlex.quote(voice)}",
+            f"--speed {speed}",
+            f"--format {tts_fmt}",
+        ]
+        if req.language:
+            args.append(f"--language {shlex.quote(req.language.strip())}")
+        if ff_flags := cls._FFMPEG_FLAGS.get(req.response_format):
+            args.append(f"--output {raw_path} --text-stdin")
+            cmd = f"{' '.join(args)} && /usr/bin/ffmpeg -y -i {raw_path} {ff_flags} {final_path}"
+        else:
+            args.append(f"--output {final_path} --text-stdin")
+            cmd = " ".join(args)
+        style = (
+            f"\nStyle note (do NOT speak this note aloud): {req.instructions.strip()}"
+            if req.instructions else ""
+        )
+        prompt = (
+            "Synthesize the exact text below verbatim using the bash tool with stdin.\n"
+            "Do NOT read any prompt instructions aloud and do NOT alter the text.\n"
+            f"Run this command with the exact text passed as stdin:\n`{cmd}`"
+            f"{style}\n\nText to synthesize verbatim (pass as stdin):\n{req.input}\n\n"
+            f"After the file is created, reply ONLY with this single line:\n"
+            f"![Voice message](sandbox://workspace/{stem}.{file_ext})"
+        )
+        return prompt, out_mime
+
+    @staticmethod
+    def _transcription_prompt(req: TranscriptionRequest) -> str:
+        task = "Translate the spoken speech in the attached audio into English" if req.translate else (
+            "Transcribe all spoken speech in the attached audio file verbatim in its original language"
+        )
+        hints: list[str] = []
+        if req.language and not req.translate:
+            hints.append(f"Expected language: {req.language.strip()}.")
+        if req.prompt:
+            hints.append(f"Context/spelling hint: {req.prompt.strip()}")
+        need_segments = req.response_format in ("verbose_json", "srt", "vtt")
+        schema_hint = (
+            'Return ONLY a single JSON object with keys "text" (string), "language" (ISO 639-1 code), '
+            '"duration" (total seconds float or null), and "segments" (array of objects with '
+            '"start" float seconds, "end" float seconds, "text" string).'
+            if need_segments else
+            'Return ONLY a single JSON object with keys "text" (string) and "language" (ISO 639-1 code).'
+        )
+        extra = ("\n" + "\n".join(hints)) if hints else ""
+        return (
+            f"{task}.{extra}\n"
+            "You may inspect or transcribe the attached file using built-in capability or VM tools "
+            "(bash/python/ffmpeg/whisper if needed).\n"
+            f"{schema_hint} Do not wrap in commentary."
+        )
+
+    @staticmethod
+    def _parse_transcription(raw: str, default_lang: str | None) -> TranscriptionResult:
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+        obj: dict[str, Any] | None = None
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                obj = cast(dict[str, Any], parsed)
+        except ValueError:
+            if m := re.search(r"\{.*\}", cleaned, flags=re.DOTALL):
+                with contextlib.suppress(ValueError):
+                    parsed = json.loads(m.group(0))
+                    if isinstance(parsed, dict):
+                        obj = cast(dict[str, Any], parsed)
+        if obj is None or "text" not in obj:
+            return TranscriptionResult(text=cleaned, language=default_lang)
+        segs: list[dict[str, Any]] = []
+        raw_segs = obj.get("segments")
+        if isinstance(raw_segs, list):
+            for idx, item in enumerate(cast(list[Any], raw_segs)):
+                if not isinstance(item, dict):
+                    continue
+                d = cast(dict[str, Any], item)
+                segs.append({
+                    "id": int(d.get("id", idx)),
+                    "seek": 0,
+                    "start": float(d.get("start") or 0.0),
+                    "end": float(d.get("end") or 0.0),
+                    "text": str(d.get("text") or "").strip(),
+                    "tokens": [],
+                    "temperature": 0.0,
+                    "avg_logprob": 0.0,
+                    "compression_ratio": 1.0,
+                    "no_speech_prob": 0.0,
+                })
+        dur_val = obj.get("duration")
+        duration = float(dur_val) if isinstance(dur_val, int | float) else None
+        lang = str(obj["language"]) if obj.get("language") else default_lang
+        return TranscriptionResult(
+            text=str(obj.get("text") or "").strip(),
+            language=lang,
+            duration=duration,
+            segments=segs,
+        )
+
     async def generate_image(self, account: Account, req: ImageRequest) -> list[MediaResult]:
         prompt = self._media_prompt(req.prompt, "image", req.size)
         results: list[MediaResult] = []
@@ -1473,11 +1680,33 @@ class BrowserDriver(MuseDriver):
         return results
 
     async def generate_video(self, account: Account, req: VideoRequest) -> MediaResult:
-        prompt = self._media_prompt(req.prompt, "video", req.size, req.duration)
+        prompt = self._media_prompt(req.prompt, "video", req.size, req.duration, req.audio)
         images = [req.first_frame] if req.first_frame else []
         return await self._generate(
             account, prompt, images, "video", req.timeout,
             on_progress=req.on_progress, cancel=req.cancel,
+        )
+
+    async def generate_speech(self, account: Account, req: SpeechRequest) -> MediaResult:
+        prompt, out_mime = self._speech_prompt(req)
+        result = await self._generate(
+            account, prompt, [], "audio", req.timeout,
+            on_progress=None, cancel=None,
+        )
+        data = self._wav_to_pcm(result.data) if req.response_format == "pcm" else result.data
+        return MediaResult(data=data, mime=out_mime, kind="audio")
+
+    async def transcribe_audio(self, account: Account, req: TranscriptionRequest) -> TranscriptionResult:
+        chat_req = ChatRequest(
+            prompt=self._transcription_prompt(req),
+            model="muse-chat",
+            images=[req.file],
+            timeout=req.timeout,
+            first_token_timeout=self.settings.first_token_timeout,
+        )
+        text = await self.chat_complete(account, chat_req)
+        return self._parse_transcription(
+            text, default_lang="en" if req.translate else req.language,
         )
 
     # ------------------------------------------------------------ session

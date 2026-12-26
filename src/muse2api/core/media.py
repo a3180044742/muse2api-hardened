@@ -28,7 +28,47 @@ _EXT_BY_MIME = {
     "video/mp4": ".mp4",
     "video/webm": ".webm",
     "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/aac": ".aac",
+    "audio/mp4": ".m4a",
+    "audio/flac": ".flac",
+    "audio/pcm": ".pcm",
 }
+
+_AUDIO_MIME_BY_FORMAT = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "wave": "audio/wav",
+    "opus": "audio/opus",
+    "ogg": "audio/ogg",
+    "aac": "audio/aac",
+    "m4a": "audio/mp4",
+    "flac": "audio/flac",
+    "pcm": "audio/pcm",
+}
+
+
+def decode_audio_b64(data_b64: str, fmt: str) -> tuple[bytes, str, str]:
+    """Decode base64-encoded OpenAI ``input_audio`` into ``(bytes, mime, ext)``."""
+    raw = data_b64.split(",", 1)[1] if data_b64.startswith("data:") and "," in data_b64 else data_b64
+    try:
+        payload = base64.b64decode(raw, validate=True)
+    except ValueError as exc:
+        message = "invalid base64 data in input_audio"
+        raise InvalidRequest(message) from exc
+    if not payload:
+        message = "empty input_audio payload"
+        raise InvalidRequest(message)
+    clean_fmt = (fmt or "mp3").strip().lower().lstrip(".")
+    mime = _AUDIO_MIME_BY_FORMAT.get(clean_fmt, f"audio/{clean_fmt or 'mpeg'}")
+    ext = _EXT_BY_MIME.get(mime, f".{clean_fmt or 'mp3'}")
+    return payload, mime, ext
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-]+\.[A-Za-z0-9]+$")
 
 

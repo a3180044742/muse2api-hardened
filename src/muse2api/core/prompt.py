@@ -51,6 +51,8 @@ class FlatPrompt:
     """Image references (data URLs or http(s) URLs) found in the messages, in order."""
     attachments: list[TextAttachment] = field(default_factory=list[TextAttachment])
     """Overflow plain-text attachments (e.g. ``conversation_history.txt``)."""
+    audios: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    """Inline audio parts ``(format, base64_data)`` found in the messages, in order."""
 
     @property
     def total_chars(self) -> int:
@@ -74,7 +76,23 @@ def _part_image_ref(part: dict[str, Any]) -> list[str]:
     return [ref] if ref else []
 
 
-def _content_to_text(content: Any, images: list[str]) -> str:
+def _part_audio_ref(part: dict[str, Any]) -> list[tuple[str, str]]:
+    """Audio (format, base64_data) carried by an ``input_audio`` content part."""
+    if part.get("type") != "input_audio":
+        return []
+    audio = part.get("input_audio")
+    if not isinstance(audio, dict):
+        return []
+    audio_dict = cast(dict[str, Any], audio)
+    data = audio_dict.get("data")
+    if not isinstance(data, str) or not data.strip():
+        return []
+    fmt = str(audio_dict.get("format") or "mp3").strip().lower()
+    return [(fmt, data.strip())]
+
+
+def _content_to_text(content: Any, images: list[str],
+                     audios: list[tuple[str, str]] | None = None) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
@@ -86,6 +104,8 @@ def _content_to_text(content: Any, images: list[str]) -> str:
             continue
         p = cast(dict[str, Any], part)
         images.extend(_part_image_ref(p))
+        if audios is not None:
+            audios.extend(_part_audio_ref(p))
         parts.append(_part_text(p))
     return "\n".join(p for p in parts if p)
 
@@ -110,8 +130,9 @@ def _tool_call_obj(tc: Any) -> dict[str, Any] | None:
     return {"name": name, "arguments": args}
 
 
-def _message_to_text(msg: dict[str, Any], images: list[str]) -> str:
-    content_text = _content_to_text(msg.get("content"), images).strip()
+def _message_to_text(msg: dict[str, Any], images: list[str],
+                     audios: list[tuple[str, str]] | None = None) -> str:
+    content_text = _content_to_text(msg.get("content"), images, audios).strip()
     role = msg.get("role", "user")
     tool_calls = msg.get("tool_calls")
 
@@ -367,15 +388,16 @@ def flatten_messages(
     overflow_keep_recent_chars: int = DEFAULT_OVERFLOW_KEEP_RECENT_CHARS,
 ) -> FlatPrompt:
     images: list[str] = []
+    audios: list[tuple[str, str]] = []
     turns: list[tuple[str, str]] = []
     for msg in messages:
         role = msg.get("role", "user")
-        text = _message_to_text(msg, images).strip()
+        text = _message_to_text(msg, images, audios).strip()
         if text:
             turns.append((role, text))
 
     if not turns:
-        return FlatPrompt(text="", images=images)
+        return FlatPrompt(text="", images=images, audios=audios)
 
     tool_section = format_tools_prompt(tools) if tools else ""
     system = [text for role, text in turns if role in ("system", "developer")]
@@ -388,7 +410,7 @@ def flatten_messages(
             threshold=overflow_threshold_chars,
             keep_recent_budget=overflow_keep_recent_chars,
         )
-        return FlatPrompt(text=inline, images=images, attachments=attachments)
+        return FlatPrompt(text=inline, images=images, attachments=attachments, audios=audios)
 
     # The muse web chat has no system role, so system/developer messages are
     # folded, in order, into a delimited block that leads the prompt; buried
@@ -398,7 +420,7 @@ def flatten_messages(
         instructions = "<system_instructions>\n" + "\n\n".join(system) + "\n</system_instructions>"
 
     if not rest:
-        return FlatPrompt(text=instructions, images=images)
+        return FlatPrompt(text=instructions, images=images, audios=audios)
 
     if _is_verbatim_single_turn(rest, tool_section):
         body = rest[0][1]
@@ -410,4 +432,4 @@ def flatten_messages(
         threshold=overflow_threshold_chars,
         keep_recent_budget=overflow_keep_recent_chars,
     )
-    return FlatPrompt(text=inline, images=images, attachments=attachments)
+    return FlatPrompt(text=inline, images=images, attachments=attachments, audios=audios)

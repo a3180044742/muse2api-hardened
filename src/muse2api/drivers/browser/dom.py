@@ -21,7 +21,10 @@ STOP_BUTTON = 'button[aria-label*="Stop" i]'
 APPROVAL_CARD = '[data-testid="hatch-inline-approval-card"]'
 FILE_INPUT = 'input[type="file"]'
 
-LOGIN_HINTS = ("log in", "sign in", "create an account", "use another account")
+LOGIN_HINTS = (
+    "log in", "sign in", "create an account", "use another account",
+    "欢迎使用 muse", "用 facebook 继续", "用 instagram 继续", "使用手机号或邮箱",
+)
 DISCONNECTED_HINTS = ("muse is disconnected", "we disconnected muse",
                       "submit a feedback ticket to reconnect")
 QUOTA_HINTS = ("out of credits", "usage limit", "limit reached", "token limit")
@@ -51,6 +54,7 @@ PAGE_STATE = f"""(() => {{
            && (!hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated')
            && !body.includes('Connecting...'),
     hasInput: !!document.querySelector({q(INPUT)}),
+    host: location.hostname,
     path: location.pathname,
     head: body.slice(0, 800),
   }};
@@ -86,14 +90,18 @@ CHAT_STATE = f"""(() => {{
   const atts = [...document.querySelectorAll({q(ATTACHMENT)})].map(a => {{
     const tid = a.getAttribute('data-testid') || '';
     const v = a.querySelector('video'), i = a.querySelector('img');
+    const aud = a.querySelector('audio');
     const m = v || i;
     const videoCard = !v && tid.includes('video')
       && !!a.querySelector('[data-hatch-video-wrapper]');
+    const audioCard = !v && !i && !aud && tid.includes('audio')
+      && !!a.querySelector('button[aria-label="Play"],button[aria-label*="Play" i]');
+    const audSrc = aud ? (aud.currentSrc || aud.src || '') : (audioCard ? 'pending-audio-play' : '');
     return {{
       tid,
-      kind: v ? 'video' : (videoCard ? 'video' : (i ? 'image' : 'unknown')),
-      preview_only: videoCard,
-      src: m ? (m.currentSrc || m.src || '') : '',
+      kind: v ? 'video' : (videoCard ? 'video' : (aud || audioCard ? 'audio' : (i ? 'image' : 'unknown'))),
+      preview_only: videoCard || audioCard,
+      src: (m ? (m.currentSrc || m.src || '') : '') || audSrc,
       w: m ? (m.videoWidth || m.naturalWidth || 0) : 0,
       h: m ? (m.videoHeight || m.naturalHeight || 0) : 0,
     }};
@@ -132,7 +140,7 @@ LAST_BUBBLE_MEDIA = f"""(() => {{
   if (!b) return {{ links: [], html: '' }};
   const urls = [];
   const push = (u) => {{ if (u && !urls.includes(u)) urls.push(u); }};
-  b.querySelectorAll('video, source').forEach(m => push(m.currentSrc || m.src || ''));
+  b.querySelectorAll('audio, video, source').forEach(m => push(m.currentSrc || m.src || ''));
   b.querySelectorAll('a[href]').forEach(a => push(a.href || ''));
   b.querySelectorAll('img').forEach(m => push(m.currentSrc || m.src || ''));
   const text = b.innerText || '';
@@ -264,6 +272,45 @@ CLOSE_FULLRES_VIEWER = """(() => {
   if (c) { c.click(); return 'closed'; }
   dlg.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}));
   return 'escape';
+})()"""
+
+# Audio attachments mount an <audio src="blob:..."> element only once their Play
+# button is clicked. Clicking Play reveals the blob URL so we can fetch it, then
+# every <audio> is paused immediately to avoid playback side effects.
+OPEN_AUDIO_PREVIEW = """(() => {
+  const btns = [...document.querySelectorAll(
+    '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label="Play"],' +
+    '[data-testid="hatch-chat-attachment-presentation-audio"] button[aria-label*="Play" i]'
+  )];
+  const b = btns[btns.length - 1];
+  if (!b) return 'missing';
+  b.click();
+  return 'clicked';
+})()"""
+
+READ_AUDIO_SRC = """(() => {
+  const auds = [...document.querySelectorAll('audio')];
+  for (let i = auds.length - 1; i >= 0; i--) {
+    const a = auds[i];
+    const src = a.currentSrc || a.src || (a.querySelector('source') || {}).src || '';
+    if (src) {
+      auds.forEach(el => { try { el.pause(); } catch (_) {} });
+      return {src};
+    }
+  }
+  const cards = [...document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-audio"]')];
+  const card = cards[cards.length - 1];
+  if (card) {
+    const fk = Object.keys(card).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+    let cur = fk ? card[fk] : null;
+    for (let step = 0; cur && step < 12; step++) {
+      const props = cur.memoizedProps || cur;
+      const u = props && (props.previewUrl || props.original || props.src || props.url);
+      if (typeof u === 'string' && /^(https?:|blob:|data:)/.test(u)) return {src: u};
+      cur = cur.return || null;
+    }
+  }
+  return null;
 })()"""
 
 

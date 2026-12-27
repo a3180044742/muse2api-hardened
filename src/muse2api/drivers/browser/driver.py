@@ -1192,7 +1192,15 @@ class BrowserDriver(MuseDriver):
     @classmethod
     def _direct_media_prompt(cls, prompt: str, kind: str, size: str | None,
                              duration: int | None = None, audio: bool | None = None) -> str:
-        return f"{cls._media_prompt(prompt, kind, size, duration, audio)}\n{cls._DIRECT_MEDIA_NOTE}"
+        base = cls._media_prompt(prompt, kind, size, duration, audio)
+        extra = ""
+        if kind == "video" and duration and duration > 10:
+            extra = (
+                f"\nSince {duration}s exceeds a single short clip, generate multiple "
+                f"sequential clips (up to 6 clips) with consistent style and stitch "
+                f"them cleanly with ffmpeg into one single {duration}-second MP4 attachment."
+            )
+        return f"{base}{extra}\n{cls._DIRECT_MEDIA_NOTE}"
 
     # muse.ai posts a completion sentence ("Here's your video…") a few seconds
     # before the media attachment's blob src is ready, so a reply that is "text

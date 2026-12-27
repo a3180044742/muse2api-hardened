@@ -332,3 +332,7 @@ async def test_settle_text_only_surfaces_upstream_reason_and_unblocks_options(dr
 
     direct = BrowserDriver._direct_media_prompt("hero DJ", "video", "16:9", 10, audio=True)
     assert "without asking confirmation" in direct and "hero DJ" in direct
+    assert "stitch them cleanly with ffmpeg" not in direct
+
+    long_direct = BrowserDriver._direct_media_prompt("hero DJ", "video", "16:9", 20, audio=True)
+    assert "stitch them cleanly with ffmpeg" in long_direct and "20-second" in long_direct

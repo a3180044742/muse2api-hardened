@@ -13,7 +13,7 @@ from muse2api.config import Settings
 from muse2api.drivers.base import ChatRequest, VideoRequest
 from muse2api.drivers.browser import dom
 from muse2api.drivers.browser.driver import BrowserDriver, _Tab
-from muse2api.errors import UpstreamAuthError, UpstreamError, UpstreamTimeout
+from muse2api.errors import UpstreamAuthError, UpstreamError, UpstreamRefused, UpstreamTimeout
 
 
 class _FakeSession:
@@ -303,3 +303,32 @@ async def test_viewer_tolerates_transient_evaluate_timeout(driver, fast):
     assert res.mime == "video/mp4"
     assert (res.width, res.height) == (1280, 720)
     assert tab.session.reads >= 2  # type: ignore[attr-defined]
+
+
+async def test_settle_text_only_surfaces_upstream_reason_and_unblocks_options(driver, fast, monkeypatch):
+    sent: list[str] = []
+
+    class _RefusalSession(_FakeSession):
+        async def evaluate(self, expr, **_):
+            if expr == dom.LAST_BUBBLE_MEDIA:
+                return {"links": []}
+            return {}
+
+    async def fake_send(_tab, text):
+        sent.append(text)
+
+    monkeypatch.setattr(driver, "_send", fake_send)
+    tab = _Tab("a0", "ctx", "t", _RefusalSession())  # type: ignore[arg-type]
+    st = {"agentCount": 1, "lastText": "Created options widget for original character.", "generating": False, "attachments": []}
+    ctx = {"base_count": 0, "grace": 0.0, "denied": False, "asked": False, "text_done_at": None, "busy": False}
+
+    action, payload = await driver._settle_text_only(tab, st, "video", ctx)
+    assert action == "continue" and payload is None
+    assert len(sent) == 1 and "without asking confirmation or presenting options" in sent[0]
+
+    st2 = {"agentCount": 2, "lastText": "Cannot depict copyrighted characters.", "generating": False, "attachments": []}
+    with pytest.raises(UpstreamRefused, match="Cannot depict copyrighted characters"):
+        await driver._settle_text_only(tab, st2, "video", ctx)
+
+    direct = BrowserDriver._direct_media_prompt("hero DJ", "video", "16:9", 10, audio=True)
+    assert "without asking confirmation" in direct and "hero DJ" in direct
